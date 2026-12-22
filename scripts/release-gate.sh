@@ -75,7 +75,7 @@ PY
   $GRADLE "${GRADLE_FLAGS[@]}" :app:testDebugUnitTest || die "full suite failed after retry"
 fi
 
-python3 - <<'PY' > /tmp/gate-tests.txt
+TEST_SUMMARY=$(python3 - <<'PY'
 import glob, xml.etree.ElementTree as ET
 tests = fails = errors = skipped = 0
 classes = 0
@@ -87,9 +87,11 @@ for f in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"):
     errors += int(r.get("errors", "0"))
     skipped += int(r.get("skipped", "0"))
 print(f"{tests} tests / {classes} classes, {fails} failures, {errors} errors, {skipped} skipped")
+if tests <= skipped or fails or errors:
+    raise SystemExit(1)
 PY
-grep -q ", 0 failures" /tmp/gate-tests.txt || die "test summary is not green: $(cat /tmp/gate-tests.txt)"
-cat /tmp/gate-tests.txt
+) || die "test summary is not green: $TEST_SUMMARY"
+echo "$TEST_SUMMARY"
 
 # --- 3. lint ----------------------------------------------------------------
 step "Lint (:app:lintDebug)"
@@ -113,7 +115,7 @@ REPORT="release-gate-${VERSION}.txt"
   echo "date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   echo "commit: $COMMIT"
   echo "tag: ${TAG:-none}"
-  echo "tests: $(cat /tmp/gate-tests.txt)"
+  echo "tests: $TEST_SUMMARY"
   echo "lint: $LINT"
   echo "cert SHA-256: $EXPECTED_CERT"
   echo

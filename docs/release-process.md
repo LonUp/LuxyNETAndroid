@@ -32,7 +32,7 @@ The script, in order (exit 1 on the first failure):
 | Step | Check |
 |---|---|
 | 1 | `git status --porcelain` empty; the given tag points at HEAD |
-| 2 | `:app:testDebugUnitTest` — each failing class is selected for one retry with `--rerun-tasks`. If the retry passes, the full suite runs again; any failure aborts. Robolectric/Compose `AppNotIdleException` flakes on loaded hosts are the known retry case |
+| 2 | `:app:testDebugUnitTest` — each failing class is selected for one retry with `--rerun-tasks`. If the retry passes, the full suite runs again. The final report must contain executed tests and no failures or errors |
 | 3 | `:app:lintDebug` — 0 errors required |
 | 4 | `:app:assembleRelease` (R8, ABI splits, signed) |
 | 5 | every APK: `aapt2 dump badging` versionCode/versionName must match `app/build.gradle.kts`; `apksigner verify --print-certs` cert SHA-256 must equal `d2bdce80…f03e74` |
