@@ -51,21 +51,26 @@ echo "commit $COMMIT  tag ${TAG:-none}  version $VERSION"
 # --- 2. unit tests ----------------------------------------------------------
 step "Unit tests (:app:testDebugUnitTest)"
 if ! $GRADLE "${GRADLE_FLAGS[@]}" :app:testDebugUnitTest; then
-  echo "tests failed — one retry of the failing class only"
-  FAILING=$(python3 - <<'PY'
+  echo "tests failed — one retry of the failing classes only"
+  FAILING_CLASSES=$(python3 - <<'PY'
 import glob, xml.etree.ElementTree as ET
-bad = []
+bad = set()
 for f in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"):
     r = ET.parse(f).getroot()
     if int(r.get("failures", "0")) or int(r.get("errors", "0")):
-        bad.append(r.get("name"))
-print(" ".join(sorted(bad)))
+        bad.add(r.attrib["name"])
+print("\n".join(sorted(bad)))
 PY
 )
-  [ -n "$FAILING" ] || die "gradle failed without a recorded test failure"
-  echo "retrying: $FAILING"
+  [ -n "$FAILING_CLASSES" ] || die "gradle failed without a recorded test failure"
+  mapfile -t FAILING <<< "$FAILING_CLASSES"
+  RETRY_FILTERS=()
+  for class_name in "${FAILING[@]}"; do
+    RETRY_FILTERS+=(--tests "$class_name")
+  done
+  echo "retrying: ${FAILING[*]}"
   $GRADLE "${GRADLE_FLAGS[@]}" :app:testDebugUnitTest \
-    --tests "$FAILING" --rerun-tasks || die "failing class failed again after one retry"
+    "${RETRY_FILTERS[@]}" --rerun-tasks || die "targeted tests failed again after one retry"
   # full suite must then be re-run to completion so the report reflects every class
   $GRADLE "${GRADLE_FLAGS[@]}" :app:testDebugUnitTest || die "full suite failed after retry"
 fi
