@@ -54,13 +54,13 @@ class ProfileImporter(
                     is LinkImporter.Result.Subscription -> {
                         val url = result.url.toHttpUrlOrNull()!!.newBuilder().fragment(null).build().toString()
                         if (!fetchedUrls.add(url)) continue
-                        val existing = repository.getAllSubscriptions().firstOrNull {
-                            it.url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString() == url
-                        }
+                        val existing = repository.findSubscriptionByUrl(url)
                         val subscription = existing ?: SubscriptionEntity(
                             name = result.name.ifBlank { "Subscription" }, url = url
                         )
-                        val summary = fetchAndReplace(subscription, groupName, existing == null)
+                        val summary = fetchAndReplace(
+                            subscription, groupName, isNew = existing == null, useProviderName = existing == null
+                        )
                         failures += summary.failures
                         notes += summary.notes
                         profiles += summary.profiles
@@ -93,9 +93,9 @@ class ProfileImporter(
     }
 
     suspend fun refreshSubscription(id: String): ImportSummary = withContext(Dispatchers.IO) {
-        val subscription = repository.getAllSubscriptions().firstOrNull { it.id == id }
+        val subscription = repository.getSubscription(id)
             ?: return@withContext ImportSummary(failures = listOf("Could not update subscription"))
-        fetchAndReplace(subscription, "Imported", false)
+        fetchAndReplace(subscription, "Imported", isNew = false, useProviderName = false)
     }
 
     suspend fun importSubscriptionUrl(
@@ -113,21 +113,20 @@ class ProfileImporter(
         val parsed = trimmed.toHttpUrlOrNull()
             ?: return@withContext ImportSummary(failures = listOf("Invalid HTTP(S) subscription URL"))
         val normalizedUrl = parsed.newBuilder().fragment(null).build().toString()
-        val existing = repository.getAllSubscriptions().firstOrNull {
-            it.url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString() == normalizedUrl
-        }
+        val existing = repository.findSubscriptionByUrl(normalizedUrl)
         val cleanName = customName.trim()
         val subscription = existing ?: SubscriptionEntity(
             name = cleanName.ifBlank { "Subscription" },
             url = normalizedUrl
         )
         val useProviderName = existing == null && cleanName.isBlank()
-        fetchAndReplace(subscription, groupName, useProviderName)
+        fetchAndReplace(subscription, groupName, isNew = existing == null, useProviderName = useProviderName)
     }
 
     private suspend fun fetchAndReplace(
         subscription: SubscriptionEntity,
         groupName: String,
+        isNew: Boolean,
         useProviderName: Boolean
     ): ImportSummary {
         try {
@@ -136,7 +135,7 @@ class ProfileImporter(
             val rejectedCount = fetched.report.nodes.size - accepted.size
             val invalidCount = fetched.report.failures.size + rejectedCount
             if (!fetched.success || accepted.isEmpty()) {
-                repository.recordSubscriptionRefreshFailure(subscription.id, subscription.url)
+                if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
                 // Policy rejections name the fix (use HTTPS); everything else stays generic
                 // so the user never sees raw transport errors.
                 val failure = if (fetched.error?.startsWith("Subscription URL must use") == true) {
@@ -165,7 +164,6 @@ class ProfileImporter(
                 subscription.copy(
                     name = if (useProviderName) fetched.profileTitle ?: subscription.name else subscription.name,
                     lastUpdatedAt = System.currentTimeMillis(),
-                    nodeCount = deduped.size,
                     lastStatus = "Updated",
                     lastError = null,
                     uploadBytes = quota?.uploadBytes ?: 0L,
@@ -175,7 +173,8 @@ class ProfileImporter(
                     profileTitle = fetched.profileTitle
                 ),
                 deduped,
-                countryDetector
+                countryDetector,
+                isNew = isNew
             )
             return ImportSummary(
                 profiles = persistedCount,
@@ -188,7 +187,7 @@ class ProfileImporter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            repository.recordSubscriptionRefreshFailure(subscription.id, subscription.url)
+            if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
             return ImportSummary(failures = listOf("Could not update subscription"))
         }
     }

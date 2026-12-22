@@ -218,7 +218,7 @@ class MigrationAndDeduplicationTest {
         val migratedDb = Room.databaseBuilder(context, LuxyVpnDatabase::class.java, dbFile.absolutePath)
             .addMigrations(
                 LuxyVpnDatabase.MIGRATION_5_6, LuxyVpnDatabase.MIGRATION_6_7,
-                LuxyVpnDatabase.MIGRATION_7_8, LuxyVpnDatabase.MIGRATION_8_9
+                LuxyVpnDatabase.MIGRATION_7_8, LuxyVpnDatabase.MIGRATION_8_9, LuxyVpnDatabase.MIGRATION_9_10
             )
             .build()
         try {
@@ -424,7 +424,10 @@ class MigrationAndDeduplicationTest {
         helper.close()
 
         val migratedDb = Room.databaseBuilder(context, LuxyVpnDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(LuxyVpnDatabase.MIGRATION_6_7, LuxyVpnDatabase.MIGRATION_7_8, LuxyVpnDatabase.MIGRATION_8_9)
+            .addMigrations(
+                LuxyVpnDatabase.MIGRATION_6_7, LuxyVpnDatabase.MIGRATION_7_8,
+                LuxyVpnDatabase.MIGRATION_8_9, LuxyVpnDatabase.MIGRATION_9_10
+            )
             .build()
         try {
             val profile = migratedDb.serverProfileDao().getById("v6-node")
@@ -451,7 +454,7 @@ class MigrationAndDeduplicationTest {
     }
 
     @Test
-    fun migration8To9PreservesAllDataAndAddsPendingNodePreferences() = runBlocking {
+    fun migration8To10PreservesAllDataAndAddsPreferencesAndRetryState() = runBlocking {
         val dbFile = File(context.cacheDir, "test_v8_migration_${System.nanoTime()}.db")
         dbFile.delete()
 
@@ -503,8 +506,8 @@ class MigrationAndDeduplicationTest {
             put("autoUpdateHours", 12)
             put("lastUpdatedAt", nowMs - 60_000L)
             put("nodeCount", 1)
-            put("lastStatus", "Updated")
-            putNull("lastError")
+            put("lastStatus", "Failed")
+            put("lastError", "Could not update subscription")
             put("createdAt", nowMs - 120_000L)
             put("uploadBytes", 1_000_000L)
             put("downloadBytes", 2_500_000L)
@@ -671,10 +674,10 @@ class MigrationAndDeduplicationTest {
         helper.close()
 
         val migratedDb = Room.databaseBuilder(context, LuxyVpnDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(LuxyVpnDatabase.MIGRATION_8_9)
+            .addMigrations(LuxyVpnDatabase.MIGRATION_8_9, LuxyVpnDatabase.MIGRATION_9_10)
             .build()
         try {
-            assertEquals(9, migratedDb.openHelper.writableDatabase.version)
+            assertEquals(10, migratedDb.openHelper.writableDatabase.version)
 
             val sub = migratedDb.subscriptionDao().getById("sub-v8")
             assertNotNull(sub)
@@ -687,6 +690,11 @@ class MigrationAndDeduplicationTest {
             assertEquals("Provider V8", sub.profileTitle)
             assertFalse(sub.isEnabledForConnection)
             assertEquals("", sub.pendingNodePreferences)
+            assertEquals(nowMs - 60_000L, sub.lastUpdatedAt)
+            assertEquals("Failed", sub.lastStatus)
+            assertEquals("Could not update subscription", sub.lastError)
+            assertEquals(null, sub.lastRefreshFailedAt)
+            assertEquals(0, sub.refreshFailureCount)
 
             val subNode = migratedDb.serverProfileDao().getById("v8-sub-node")
             assertNotNull(subNode)

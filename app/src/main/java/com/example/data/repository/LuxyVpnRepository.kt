@@ -81,6 +81,10 @@ class LuxyVpnRepository(
     suspend fun getAllProfiles(): List<ServerProfileEntity> = db.serverProfileDao().getAll()
     suspend fun getAllRoutingRules(): List<RoutingRuleEntity> = db.routingRuleDao().getAll()
     suspend fun getAllSubscriptions(): List<SubscriptionEntity> = db.subscriptionDao().getAll()
+    suspend fun getSubscription(id: String): SubscriptionEntity? = db.subscriptionDao().getById(id)
+
+    suspend fun findSubscriptionByUrl(normalizedUrl: String): SubscriptionEntity? =
+        getAllSubscriptions().firstOrNull { normalizeSubscriptionUrl(it.url) == normalizedUrl }
 
     /**
      * Idempotent post-migration backfill: computes missing canonical fingerprints, runs offline
@@ -609,7 +613,7 @@ class LuxyVpnRepository(
 
     /** Keep identity and working nodes; a different provider must not inherit old metadata. */
     suspend fun editSubscription(id: String, name: String, url: String) {
-        val normalized = url.trim().toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString()
+        val normalized = normalizeSubscriptionUrl(url.trim())
         require(normalized != null && name.isNotBlank()) { "Invalid subscription details" }
         SubscriptionUrlPolicy.rejection(normalized)?.let { throw IllegalArgumentException(it) }
         db.withTransaction {
@@ -617,14 +621,15 @@ class LuxyVpnRepository(
             val existing = subscriptions.firstOrNull { it.id == id }
                 ?: throw IllegalArgumentException("Subscription not found")
             require(subscriptions.none {
-                it.id != id && it.url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString() == normalized
+                it.id != id && normalizeSubscriptionUrl(it.url) == normalized
             }) { "Subscription URL already exists" }
             db.subscriptionDao().upsert(if (existing.url == normalized) {
                 existing.copy(name = name.trim())
             } else {
                 existing.copy(name = name.trim(), url = normalized, lastUpdatedAt = null,
                     lastStatus = "Idle", lastError = null, uploadBytes = 0, downloadBytes = 0,
-                    totalBytes = 0, expireAtEpochSec = 0, profileTitle = null)
+                    totalBytes = 0, expireAtEpochSec = 0, profileTitle = null,
+                    lastRefreshFailedAt = null, refreshFailureCount = 0)
             })
         }
     }
@@ -641,15 +646,24 @@ class LuxyVpnRepository(
         }
     }
 
-    suspend fun recordSubscriptionRefreshFailure(id: String, url: String) =
-        db.subscriptionDao().recordRefreshFailure(id, url, "Could not update subscription")
-
+    suspend fun recordSubscriptionRefreshFailure(subscription: SubscriptionEntity) {
+        // A failure from a superseded request must not replace a newer success.
+        db.subscriptionDao().recordRefreshFailure(
+            id = subscription.id,
+            url = subscription.url,
+            createdAt = subscription.createdAt,
+            lastUpdatedAt = subscription.lastUpdatedAt,
+            failedAt = System.currentTimeMillis(),
+            error = "Could not update subscription"
+        )
+    }
 
     /** Validate first: a failed fetch or invalid replacement must never delete working nodes. */
     suspend fun importSubscription(
         subscription: SubscriptionEntity,
         nodes: List<ServerProfileEntity>,
-        countryDetector: CountryDetector = CountryDetector()
+        countryDetector: CountryDetector = CountryDetector(),
+        isNew: Boolean = false
     ): Int {
         require(nodes.isNotEmpty() && nodes.all {
             it.subscriptionId == subscription.id && ClientPolicy.isSupported(it)
@@ -658,11 +672,21 @@ class LuxyVpnRepository(
         val (firstMergedId, mergedNodeCount) = db.withTransaction {
             val subscriptionDao = db.subscriptionDao()
             val storedSubscription = subscriptionDao.getById(subscription.id)
-            check(storedSubscription == null || storedSubscription.url == subscription.url) {
-                "Subscription URL changed while refreshing"
+            val current = if (isNew) {
+                val normalizedUrl = normalizeSubscriptionUrl(subscription.url)
+                check(storedSubscription == null && (normalizedUrl == null || findSubscriptionByUrl(normalizedUrl) == null)) {
+                    "Subscription already exists"
+                }
+                subscription
+            } else {
+                check(storedSubscription != null && storedSubscription.url == subscription.url &&
+                    storedSubscription.createdAt == subscription.createdAt) {
+                    "Subscription was deleted, replaced, or its URL changed while refreshing"
+                }
+                storedSubscription
             }
             val pendingPreferences = LuxyBackupManager
-                .decodePendingNodePreferences(storedSubscription ?: subscription)
+                .decodePendingNodePreferences(current)
                 .associateByTo(HashMap()) { it.canonicalFingerprint }
             val existing = db.serverProfileDao().getBySubscriptionId(subscription.id)
             // Older unsupported profiles remain stored, but are never eligible to connect.
@@ -742,10 +766,19 @@ class LuxyVpnRepository(
                 db.serverProfileDao().upsertAll(chunk)
             }
             subscriptionDao.upsert(
-                subscription.copy(
+                current.copy(
                     nodeCount = mergedNodes.size,
-                    isEnabledForConnection = storedSubscription?.isEnabledForConnection ?: subscription.isEnabledForConnection,
-                    pendingNodePreferences = LuxyBackupManager.encodePendingNodePreferences(pendingPreferences.values)
+                    lastUpdatedAt = subscription.lastUpdatedAt,
+                    lastStatus = subscription.lastStatus,
+                    lastError = subscription.lastError,
+                    uploadBytes = subscription.uploadBytes,
+                    downloadBytes = subscription.downloadBytes,
+                    totalBytes = subscription.totalBytes,
+                    expireAtEpochSec = subscription.expireAtEpochSec,
+                    profileTitle = subscription.profileTitle,
+                    pendingNodePreferences = LuxyBackupManager.encodePendingNodePreferences(pendingPreferences.values),
+                    lastRefreshFailedAt = null,
+                    refreshFailureCount = 0
                 )
             )
             syncSubscriptionNodeCounts(setOf(subscription.id))
@@ -757,6 +790,9 @@ class LuxyVpnRepository(
         }
         return mergedNodeCount
     }
+
+    private fun normalizeSubscriptionUrl(url: String): String? =
+        url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString()
 
     suspend fun saveRoutingRule(rule: RoutingRuleEntity) {
         db.routingRuleDao().upsert(rule)

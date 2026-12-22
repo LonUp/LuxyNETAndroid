@@ -3,7 +3,6 @@ package com.example.core
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.example.core.SubscriptionRefreshScheduler
 import com.example.data.import.ProfileImporter
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.SettingsDataStore
@@ -24,15 +23,17 @@ class SubscriptionRefreshReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val repository = resolveRepository(appContext)
-                val subscription = repository.getAllSubscriptions().firstOrNull { it.id == subscriptionId }
-                if (subscription != null && subscription.autoUpdateHours > 0) {
+                val subscription = repository.getSubscription(subscriptionId) ?: return@launch
+                val dueAt = SubscriptionRefreshScheduler.nextDueAt(subscription)
+                // An older queued alarm may arrive after a manual refresh or while backing off.
+                if (dueAt != null && dueAt <= System.currentTimeMillis()) {
                     ProfileImporter(repository).refreshSubscription(subscriptionId)
-                    SubscriptionRefreshScheduler.scheduleAll(
-                        appContext,
-                        repository.getAllSubscriptions(),
-                        System.currentTimeMillis()
-                    )
                 }
+                SubscriptionRefreshScheduler.scheduleAll(
+                    appContext,
+                    listOfNotNull(repository.getSubscription(subscriptionId)),
+                    System.currentTimeMillis()
+                )
             } catch (_: Exception) {
                 // A failed background refresh keeps the stored snapshot; the next alarm retries.
             } finally {

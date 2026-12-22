@@ -696,7 +696,7 @@ class SmartCleanupAndTrashTest {
     fun subscriptionTrashSuppressionAndNodeCountsStayInSyncAcrossRestoreAndRefresh() = runBlocking {
         val sub = SubscriptionEntity(id = "refresh-sub", name = "Refresh", url = "https://refresh.example")
         val node = profile("refresh-node", subId = sub.id, address = "refresh-node.example")
-        repository.importSubscription(sub, listOf(node))
+        repository.importSubscription(sub, listOf(node), isNew = true)
         assertEquals(1, database.subscriptionDao().getAll().single().nodeCount)
 
         val first = repository.getAllProfiles().single()

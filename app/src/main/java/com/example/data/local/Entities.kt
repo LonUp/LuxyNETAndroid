@@ -104,7 +104,10 @@ data class SubscriptionEntity(
     val profileTitle: String? = null,
     val isEnabledForConnection: Boolean = true,
     /** Restored user overrides whose configurations have not been fetched yet. */
-    @ColumnInfo(defaultValue = "''") val pendingNodePreferences: String = ""
+    @ColumnInfo(defaultValue = "''") val pendingNodePreferences: String = "",
+    /** Local retry state; older rows have no recorded failure time. */
+    val lastRefreshFailedAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val refreshFailureCount: Int = 0
 )
 
 @Entity(

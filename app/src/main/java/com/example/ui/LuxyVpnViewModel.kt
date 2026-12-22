@@ -896,7 +896,10 @@ class LuxyVpnViewModel internal constructor(
 
     fun deleteSubscription(id: String) = manageSubscription(
         "Subscription deleted", "Could not delete subscription"
-    ) { repository.deleteSubscriptionAndNodes(id) }
+    ) {
+        repository.deleteSubscriptionAndNodes(id)
+        SubscriptionRefreshScheduler.cancel(app, id)
+    }
 
     private fun manageSubscription(success: String, failure: String, action: suspend () -> Unit) {
         if (!operation.tryLock()) {
@@ -912,13 +915,16 @@ class LuxyVpnViewModel internal constructor(
         _isImporting.value = true
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                action()
+                val notice = try {
+                    action()
+                    success
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failure
+                }
                 rescheduleSubscriptionRefreshAlarms()
-                showNotice(success)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                showNotice(failure)
+                showNotice(notice)
             } finally {
                 _isImporting.value = false
                 operation.unlock()

@@ -4,19 +4,24 @@ import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.Base64Compat
+import com.example.data.import.ImportSummary
 import com.example.data.import.ProfileImporter
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -96,20 +101,23 @@ class MinimalImportTest {
         assertEquals(1, importer.importText(url).profiles)
         val original = repository.getAllProfiles()
         val subscription = repository.getAllSubscriptions().single()
-        for (response in listOf(
+        for ((index, response) in listOf(
             MockResponse().setResponseCode(503),
             MockResponse().setBody("hy2://secret@unsupported.example:443"),
             MockResponse().setBody("<html>sign in</html>"),
             MockResponse().setBody("vless://id@broken.example:0?security=tls")
-        )) {
+        ).withIndex()) {
             server.enqueue(response)
             val failed = importer.importText(url)
             assertEquals(0, failed.profiles)
             assertEquals(0, failed.subscriptions)
             assertTrue(failed.failures.isNotEmpty())
             assertEquals(original, repository.getAllProfiles())
+            val stored = repository.getAllSubscriptions().single()
+            assertNotNull(stored.lastRefreshFailedAt)
             assertEquals(subscription.copy(lastStatus = "Failed",
-                lastError = "Could not update subscription"), repository.getAllSubscriptions().single())
+                lastError = "Could not update subscription",
+                lastRefreshFailedAt = stored.lastRefreshFailedAt, refreshFailureCount = index + 1), stored)
         }
     }
 
@@ -125,6 +133,64 @@ class MinimalImportTest {
         assertEquals(id, repository.getAllSubscriptions().single().id)
         assertEquals("two.example", repository.getAllProfiles().single().address)
         assertEquals(repository.getAllProfiles().single().id, repository.getSettings().activeProfileId)
+    }
+
+    @Test fun refreshCannotRestoreADeletedSubscriptionOrItsNodes() = runBlocking {
+        val url = server.url("/subscription").toString()
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(url).subscriptions)
+        val subscription = repository.getAllSubscriptions().single()
+
+        val result = fetchAcrossEdit({ importer.refreshSubscription(subscription.id) }) {
+            repository.deleteSubscriptionAndNodes(subscription.id)
+        }
+
+        assertTrue(repository.getAllSubscriptions().isEmpty())
+        assertTrue(repository.getAllProfiles().isEmpty())
+        assertEquals(null, repository.getSettings().activeProfileId)
+        assertEquals(0, result.subscriptions)
+        assertTrue(result.failures.isNotEmpty())
+    }
+
+    @Test fun reimportKeepsConcurrentSubscriptionEditsAndUpdatesProviderMetadata() = runBlocking {
+        val url = server.url("/subscription").toString()
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(url).subscriptions)
+        val subscription = repository.getAllSubscriptions().single()
+
+        val result = fetchAcrossEdit({ importer.importSubscriptionUrl(url) }) {
+            repository.editSubscription(subscription.id, "New name", url)
+            repository.setSubscriptionEnabledForConnection(subscription.id, false)
+            repository.saveSubscription(repository.getAllSubscriptions().single().copy(autoUpdateHours = 0))
+        }
+
+        assertEquals(1, result.subscriptions)
+        val refreshed = repository.getAllSubscriptions().single()
+        assertEquals("New name", refreshed.name)
+        assertEquals(0, refreshed.autoUpdateHours)
+        assertFalse(refreshed.isEnabledForConnection)
+        assertEquals(subscription.createdAt, refreshed.createdAt)
+        assertEquals("Provider refreshed", refreshed.profileTitle)
+        assertEquals("two.example", repository.getAllProfiles().single().address)
+    }
+
+    @Test fun inFlightRefreshCannotReplaceNodesAfterUrlChange() = runBlocking {
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(server.url("/old").toString()).subscriptions)
+        val subscription = repository.getAllSubscriptions().single()
+        val nodes = repository.getAllProfiles()
+        val newUrl = server.url("/new").toString()
+
+        val result = fetchAcrossEdit({ importer.refreshSubscription(subscription.id) }) {
+            repository.editSubscription(subscription.id, "New provider", newUrl)
+        }
+
+        assertEquals(0, result.subscriptions)
+        val edited = repository.getAllSubscriptions().single()
+        assertEquals(newUrl, edited.url)
+        assertEquals("Idle", edited.lastStatus)
+        assertEquals(null, edited.profileTitle)
+        assertEquals(nodes, repository.getAllProfiles())
     }
 
     @Test fun cancelledNetworkImportCannotCreateSubscriptionOrNodes() = runBlocking {
@@ -208,16 +274,18 @@ class MinimalImportTest {
         val original = repository.getAllSubscriptions().single()
         val nodes = repository.getAllProfiles()
         val active = repository.getSettings().activeProfileId
-        for (response in listOf(
+        for ((index, response) in listOf(
             MockResponse().setResponseCode(503),
             MockResponse().setBody("vless://private-secret@broken.example:0"),
             MockResponse().setBody("<html>private-secret</html>")
-        )) {
+        ).withIndex()) {
             server.enqueue(response)
             assertEquals(0, importer.refreshSubscription(original.id).subscriptions)
             val failed = repository.getAllSubscriptions().single()
+            assertNotNull(failed.lastRefreshFailedAt)
             assertEquals(original.copy(lastStatus = "Failed",
-                lastError = "Could not update subscription"), failed)
+                lastError = "Could not update subscription", lastRefreshFailedAt = failed.lastRefreshFailedAt,
+                refreshFailureCount = index + 1), failed)
             assertFalse(failed.lastError.orEmpty().contains("private-secret"))
             assertEquals(nodes, repository.getAllProfiles())
             assertEquals(active, repository.getSettings().activeProfileId)
@@ -256,6 +324,8 @@ class MinimalImportTest {
         val original = repository.getAllSubscriptions().single()
         val nodes = repository.getAllProfiles()
         val active = repository.getSettings().activeProfileId
+        server.enqueue(MockResponse().setResponseCode(503))
+        assertTrue(importer.refreshSubscription(original.id).failures.isNotEmpty())
         val newUrl = server.url("/new?token=new-secret").toString()
         repository.editSubscription(original.id, "New provider", " $newUrl#display ")
         val edited = repository.getAllSubscriptions().single()
@@ -264,6 +334,8 @@ class MinimalImportTest {
         assertEquals(original.createdAt, edited.createdAt)
         assertEquals(null, edited.lastUpdatedAt)
         assertEquals(null, edited.lastError)
+        assertEquals(null, edited.lastRefreshFailedAt)
+        assertEquals(0, edited.refreshFailureCount)
         assertEquals(null, edited.profileTitle)
         assertEquals("Idle", edited.lastStatus)
         assertEquals(0L, edited.uploadBytes)
@@ -277,9 +349,12 @@ class MinimalImportTest {
         assertEquals(active, repository.getSettings().activeProfileId)
         server.enqueue(MockResponse().setBody(second))
         assertEquals(1, importer.refreshSubscription(original.id).subscriptions)
+        val updated = repository.getAllSubscriptions().single()
+        assertEquals(null, updated.lastRefreshFailedAt)
+        assertEquals(0, updated.refreshFailureCount)
         assertEquals("two.example", repository.getAllProfiles().single().address)
         assertEquals(original.id, repository.getAllProfiles().single().subscriptionId)
-        assertEquals("New provider", repository.getAllSubscriptions().single().name)
+        assertEquals("New provider", updated.name)
     }
 
     @Test fun invalidOrDuplicateUrlEditsCannotAlterSubscriptionsOrNodes() = runBlocking {
@@ -375,5 +450,28 @@ class MinimalImportTest {
         // Loopback URLs stay allowed (local panels).
         repository.editSubscription(seeded.id, "Local", server.url("/still-local").toString())
         assertEquals("Local", repository.getAllSubscriptions().single().name)
+    }
+
+    private suspend fun fetchAcrossEdit(
+        fetch: suspend () -> ImportSummary,
+        edit: suspend () -> Unit
+    ): ImportSummary = coroutineScope {
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requestStarted.countDown()
+                check(releaseResponse.await(15, TimeUnit.SECONDS)) { "Test did not release the fetch" }
+                return MockResponse().setBody(second).setHeader("profile-title", "Provider refreshed")
+            }
+        }
+        val inFlight = async(Dispatchers.IO) { fetch() }
+        try {
+            assertTrue(requestStarted.await(10, TimeUnit.SECONDS))
+            edit()
+        } finally {
+            releaseResponse.countDown()
+        }
+        inFlight.await()
     }
 }

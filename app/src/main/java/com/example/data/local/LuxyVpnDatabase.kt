@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
         NetworkStrategyEntity::class,
         DeletedProfileBackupEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class LuxyVpnDatabase : RoomDatabase() {
@@ -170,6 +170,13 @@ abstract class LuxyVpnDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE subscriptions ADD COLUMN lastRefreshFailedAt INTEGER")
+                db.execSQL("ALTER TABLE subscriptions ADD COLUMN refreshFailureCount INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): LuxyVpnDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: buildDatabase(context.applicationContext).also { INSTANCE = it }
@@ -187,7 +194,8 @@ abstract class LuxyVpnDatabase : RoomDatabase() {
                     MIGRATION_5_6,
                     MIGRATION_6_7,
                     MIGRATION_7_8,
-                    MIGRATION_8_9
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
                 )
                 .addCallback(object : Callback() {
                     override fun onCreate(sqliteDb: SupportSQLiteDatabase) {
