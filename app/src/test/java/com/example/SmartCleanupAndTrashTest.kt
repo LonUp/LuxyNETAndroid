@@ -713,7 +713,8 @@ class SmartCleanupAndTrashTest {
         val trashRow = database.deletedProfileBackupDao().getAll().single()
         assertEquals(0, database.subscriptionDao().getAll().single().nodeCount)
 
-        repository.importSubscription(sub, listOf(node.copy(name = "Refreshed name")))
+        val refresh = requireNotNull(repository.claimSubscriptionRefresh(sub.id))
+        repository.importSubscription(refresh, listOf(node.copy(name = "Refreshed name")))
         assertTrue(repository.getAllProfiles().isEmpty())
         assertEquals(0, database.subscriptionDao().getAll().single().nodeCount)
 
@@ -727,7 +728,8 @@ class SmartCleanupAndTrashTest {
         )
         val finalTrashRow = database.deletedProfileBackupDao().getAll().single()
         assertEquals(1, repository.permanentlyDeleteTrashEntries(listOf(finalTrashRow.id)))
-        repository.importSubscription(sub, listOf(node))
+        val nextRefresh = requireNotNull(repository.claimSubscriptionRefresh(sub.id))
+        repository.importSubscription(nextRefresh, listOf(node))
         assertEquals(1, repository.getAllProfiles().size)
         assertEquals(1, database.subscriptionDao().getAll().single().nodeCount)
     }

@@ -107,7 +107,9 @@ data class SubscriptionEntity(
     @ColumnInfo(defaultValue = "''") val pendingNodePreferences: String = "",
     /** Local retry state; older rows have no recorded failure time. */
     val lastRefreshFailedAt: Long? = null,
-    @ColumnInfo(defaultValue = "0") val refreshFailureCount: Int = 0
+    @ColumnInfo(defaultValue = "0") val refreshFailureCount: Int = 0,
+    /** Last claimed refresh, cleared on completion or URL edit. This local state is not backed up. */
+    val refreshRequestToken: String? = null
 )
 
 @Entity(

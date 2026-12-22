@@ -23,21 +23,16 @@ class SubscriptionRefreshReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val repository = resolveRepository(appContext)
-                val subscription = repository.getSubscription(subscriptionId) ?: return@launch
-                val dueAt = SubscriptionRefreshScheduler.nextDueAt(subscription)
-                // An older queued alarm may arrive after a manual refresh or while backing off.
-                if (dueAt != null && dueAt <= System.currentTimeMillis()) {
-                    ProfileImporter(repository).refreshSubscription(subscriptionId)
-                }
+                ProfileImporter(repository).refreshSubscription(subscriptionId, automatic = true)
                 SubscriptionRefreshScheduler.scheduleAll(
                     appContext,
                     listOfNotNull(repository.getSubscription(subscriptionId)),
                     System.currentTimeMillis()
                 )
             } catch (_: Exception) {
-                // A failed background refresh keeps the stored snapshot; the next alarm retries.
+                // A later app-start or boot scheduling pass can re-arm after a storage error.
             } finally {
-                result.finish()
+                result?.finish()
             }
         }
     }

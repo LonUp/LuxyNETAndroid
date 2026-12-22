@@ -77,17 +77,19 @@ interface SubscriptionDao {
     @Query("SELECT * FROM subscriptions WHERE id = :id")
     suspend fun getById(id: String): SubscriptionEntity?
 
+    @Query("UPDATE subscriptions SET refreshRequestToken = :token WHERE id = :id")
+    suspend fun claimRefresh(id: String, token: String)
+
     @Query("""
         UPDATE subscriptions
         SET lastStatus = 'Failed', lastError = :error, lastRefreshFailedAt = :failedAt,
-            refreshFailureCount = MIN(refreshFailureCount + 1, 2147483647)
-        WHERE id = :id AND url = :url AND createdAt = :createdAt AND lastUpdatedAt IS :lastUpdatedAt
+            refreshFailureCount = MIN(refreshFailureCount + 1, 2147483647), refreshRequestToken = NULL
+        WHERE id = :id AND url = :url AND refreshRequestToken = :token
     """)
     suspend fun recordRefreshFailure(
         id: String,
         url: String,
-        createdAt: Long,
-        lastUpdatedAt: Long?,
+        token: String,
         failedAt: Long,
         error: String
     )

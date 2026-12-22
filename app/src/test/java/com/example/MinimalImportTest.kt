@@ -8,10 +8,12 @@ import com.example.data.import.ImportSummary
 import com.example.data.import.ProfileImporter
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.SettingsDataStore
+import com.example.data.local.SubscriptionEntity
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -161,7 +163,8 @@ class MinimalImportTest {
         val result = fetchAcrossEdit({ importer.importSubscriptionUrl(url) }) {
             repository.editSubscription(subscription.id, "New name", url)
             repository.setSubscriptionEnabledForConnection(subscription.id, false)
-            repository.saveSubscription(repository.getAllSubscriptions().single().copy(autoUpdateHours = 0))
+            val current = repository.getAllSubscriptions().single()
+            repository.saveSubscription(current.copy(autoUpdateHours = 0, refreshRequestToken = null))
         }
 
         assertEquals(1, result.subscriptions)
@@ -191,6 +194,128 @@ class MinimalImportTest {
         assertEquals("Idle", edited.lastStatus)
         assertEquals(null, edited.profileTitle)
         assertEquals(nodes, repository.getAllProfiles())
+    }
+
+    @Test fun newerManualRefreshWinsOverAnOlderAutomaticSuccess() = runBlocking {
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(server.url("/sub").toString()).subscriptions)
+        val subscription = repository.getAllSubscriptions().single()
+        repository.saveSubscription(subscription.copy(lastUpdatedAt = System.currentTimeMillis() - 13 * 3_600_000L))
+
+        val older = fetchAcrossEdit(
+            fetch = { importer.refreshSubscription(subscription.id, automatic = true) },
+            concurrentResponse = MockResponse().setBody(first).setHeader("profile-title", "Newest")
+                .setHeader("subscription-userinfo", "download=42")
+        ) {
+            assertEquals(1, importer.refreshSubscription(subscription.id).subscriptions)
+        }
+
+        assertEquals(0, older.subscriptions)
+        assertTrue(older.failures.isNotEmpty())
+        val latest = repository.getAllSubscriptions().single()
+        assertEquals("Newest", latest.profileTitle)
+        assertEquals(42L, latest.downloadBytes)
+        assertEquals("one.example", repository.getAllProfiles().single().address)
+        assertEquals(repository.getAllProfiles().single().id, repository.getSettings().activeProfileId)
+    }
+
+    @Test fun staleFailureAfterSuccessDoesNotStartBackoff() = runBlocking {
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(server.url("/sub").toString()).subscriptions)
+        val id = repository.getAllSubscriptions().single().id
+        val older = fetchAcrossEdit(
+            fetch = { importer.refreshSubscription(id) },
+            heldResponse = MockResponse().setResponseCode(503),
+            concurrentResponse = MockResponse().setBody(second)
+        ) {
+            assertEquals(1, importer.refreshSubscription(id).subscriptions)
+        }
+
+        assertEquals(0, older.subscriptions)
+        assertTrue(older.failures.isNotEmpty())
+        val latest = repository.getAllSubscriptions().single()
+        assertEquals("Updated", latest.lastStatus)
+        assertEquals(null, latest.lastError)
+        assertEquals(null, latest.lastRefreshFailedAt)
+        assertEquals(0, latest.refreshFailureCount)
+        assertEquals("two.example", repository.getAllProfiles().single().address)
+    }
+
+    @Test fun changingUrlAwayAndBackInvalidatesTheOriginalRequest() = runBlocking {
+        val url = server.url("/original").toString()
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(url).subscriptions)
+        val id = repository.getAllSubscriptions().single().id
+        val nodes = repository.getAllProfiles()
+
+        val older = fetchAcrossEdit({ importer.refreshSubscription(id) }) {
+            repository.editSubscription(id, "Other provider", server.url("/other").toString())
+            repository.editSubscription(id, "Original provider again", url)
+        }
+
+        assertEquals(0, older.subscriptions)
+        assertTrue(older.failures.isNotEmpty())
+        val edited = repository.getAllSubscriptions().single()
+        assertEquals("Original provider again", edited.name)
+        assertEquals(url, edited.url)
+        assertEquals("Idle", edited.lastStatus)
+        assertEquals(null, edited.lastUpdatedAt)
+        assertEquals(null, edited.profileTitle)
+        assertEquals(nodes, repository.getAllProfiles())
+    }
+
+    @Test fun oldRequestCannotChangeRecreatedSubscriptionWithSameIdAndCreatedAt() = runBlocking {
+        val url = server.url("/subscription").toString()
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(url).subscriptions)
+        val original = repository.getAllSubscriptions().single()
+        val restored = SubscriptionEntity(
+            id = original.id, name = "Restored", url = url, createdAt = original.createdAt
+        )
+
+        val older = fetchAcrossEdit({ importer.refreshSubscription(original.id) }) {
+            repository.deleteSubscriptionAndNodes(original.id)
+            repository.saveSubscription(restored)
+        }
+
+        assertEquals(0, older.subscriptions)
+        assertTrue(older.failures.isNotEmpty())
+        assertEquals(restored, repository.getAllSubscriptions().single())
+        assertTrue(repository.getAllProfiles().isEmpty())
+        assertEquals(null, repository.getSettings().activeProfileId)
+    }
+
+    @Test fun failureFromDeletedRowCannotStartBackoffOnRecreatedRow() = runBlocking {
+        val original = SubscriptionEntity(name = "Original", url = server.url("/subscription").toString())
+        val restored = original.copy(name = "Restored")
+        repository.saveSubscription(original)
+
+        val older = fetchAcrossEdit(
+            fetch = { importer.refreshSubscription(original.id) },
+            heldResponse = MockResponse().setResponseCode(503)
+        ) {
+            repository.deleteSubscriptionAndNodes(original.id)
+            repository.saveSubscription(restored)
+        }
+
+        assertEquals(0, older.subscriptions)
+        assertTrue(older.failures.isNotEmpty())
+        assertEquals(restored, repository.getAllSubscriptions().single())
+    }
+
+    @Test fun automaticRefreshHonorsOptOutEvenWhenOverdueAndManualRefreshStillRuns() = runBlocking {
+        val subscription = SubscriptionEntity(
+            name = "Disabled", url = server.url("/sub").toString(), autoUpdateHours = 0,
+            lastUpdatedAt = System.currentTimeMillis() - 24 * 3_600_000L
+        )
+        repository.saveSubscription(subscription)
+        server.enqueue(MockResponse().setBody(first))
+
+        assertEquals(0, importer.refreshSubscription(subscription.id, automatic = true).subscriptions)
+        assertEquals(0, server.requestCount)
+        assertEquals(subscription, repository.getAllSubscriptions().single())
+        assertEquals(1, importer.refreshSubscription(subscription.id).subscriptions)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun cancelledNetworkImportCannotCreateSubscriptionOrNodes() = runBlocking {
@@ -454,15 +579,19 @@ class MinimalImportTest {
 
     private suspend fun fetchAcrossEdit(
         fetch: suspend () -> ImportSummary,
+        heldResponse: MockResponse = MockResponse().setBody(second).setHeader("profile-title", "Provider refreshed"),
+        concurrentResponse: MockResponse? = null,
         edit: suspend () -> Unit
     ): ImportSummary = coroutineScope {
         val requestStarted = CountDownLatch(1)
         val releaseResponse = CountDownLatch(1)
+        val firstRequest = AtomicBoolean(true)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!firstRequest.getAndSet(false)) return concurrentResponse ?: MockResponse().setResponseCode(404)
                 requestStarted.countDown()
                 check(releaseResponse.await(15, TimeUnit.SECONDS)) { "Test did not release the fetch" }
-                return MockResponse().setBody(second).setHeader("profile-title", "Provider refreshed")
+                return heldResponse
             }
         }
         val inFlight = async(Dispatchers.IO) { fetch() }

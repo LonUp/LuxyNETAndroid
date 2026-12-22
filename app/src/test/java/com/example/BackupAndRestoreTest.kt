@@ -223,7 +223,7 @@ class BackupAndRestoreTest {
             isPinned = true,
             manualCountryCode = "JP"
         )
-        sourceDb.subscriptionDao().upsert(subscription)
+        sourceDb.subscriptionDao().upsert(subscription.copy(refreshRequestToken = "in-flight"))
         sourceDb.serverProfileDao().upsert(sourceNode)
         val backup = BackupRepositoryHelper.exportBackup(
             sourceDb,
@@ -243,6 +243,7 @@ class BackupAndRestoreTest {
         )
         assertTrue(targetDb.serverProfileDao().getAll().isEmpty())
         val restoredSubscription = targetDb.subscriptionDao().getAll().single()
+        assertEquals(null, restoredSubscription.refreshRequestToken)
         assertEquals(listOf(expectedPreference), LuxyBackupManager.decodePendingNodePreferences(restoredSubscription))
 
         val reExported = BackupRepositoryHelper.exportBackup(
@@ -267,7 +268,8 @@ class BackupAndRestoreTest {
             isPinned = false,
             manualCountryCode = null
         )
-        assertEquals(1, repository.importSubscription(restoredSubscription, listOf(refreshedNode)))
+        val refresh = requireNotNull(repository.claimSubscriptionRefresh(restoredSubscription.id))
+        assertEquals(1, repository.importSubscription(refresh, listOf(refreshedNode)))
 
         val importedNode = targetDb.serverProfileDao().getAll().single()
         assertEquals(false, importedNode.isEnabled)

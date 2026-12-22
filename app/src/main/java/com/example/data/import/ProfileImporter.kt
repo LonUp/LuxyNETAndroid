@@ -54,7 +54,7 @@ class ProfileImporter(
                     is LinkImporter.Result.Subscription -> {
                         val url = result.url.toHttpUrlOrNull()!!.newBuilder().fragment(null).build().toString()
                         if (!fetchedUrls.add(url)) continue
-                        val existing = repository.findSubscriptionByUrl(url)
+                        val existing = repository.claimSubscriptionRefreshByUrl(url)
                         val subscription = existing ?: SubscriptionEntity(
                             name = result.name.ifBlank { "Subscription" }, url = url
                         )
@@ -92,11 +92,12 @@ class ProfileImporter(
         )
     }
 
-    suspend fun refreshSubscription(id: String): ImportSummary = withContext(Dispatchers.IO) {
-        val subscription = repository.getSubscription(id)
-            ?: return@withContext ImportSummary(failures = listOf("Could not update subscription"))
-        fetchAndReplace(subscription, "Imported", isNew = false, useProviderName = false)
-    }
+    suspend fun refreshSubscription(id: String, automatic: Boolean = false): ImportSummary =
+        withContext(Dispatchers.IO) {
+            val subscription = repository.claimSubscriptionRefresh(id, automatic)
+                ?: return@withContext ImportSummary(failures = listOf("Could not update subscription"))
+            fetchAndReplace(subscription, "Imported", isNew = false, useProviderName = false)
+        }
 
     suspend fun importSubscriptionUrl(
         rawUrl: String,
@@ -113,7 +114,7 @@ class ProfileImporter(
         val parsed = trimmed.toHttpUrlOrNull()
             ?: return@withContext ImportSummary(failures = listOf("Invalid HTTP(S) subscription URL"))
         val normalizedUrl = parsed.newBuilder().fragment(null).build().toString()
-        val existing = repository.findSubscriptionByUrl(normalizedUrl)
+        val existing = repository.claimSubscriptionRefreshByUrl(normalizedUrl)
         val cleanName = customName.trim()
         val subscription = existing ?: SubscriptionEntity(
             name = cleanName.ifBlank { "Subscription" },
@@ -175,7 +176,7 @@ class ProfileImporter(
                 deduped,
                 countryDetector,
                 isNew = isNew
-            )
+            ) ?: return ImportSummary(failures = listOf("Could not update subscription"))
             return ImportSummary(
                 profiles = persistedCount,
                 duplicates = duplicateCount,

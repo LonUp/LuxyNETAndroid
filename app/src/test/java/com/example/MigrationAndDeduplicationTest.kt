@@ -695,6 +695,7 @@ class MigrationAndDeduplicationTest {
             assertEquals("Could not update subscription", sub.lastError)
             assertEquals(null, sub.lastRefreshFailedAt)
             assertEquals(0, sub.refreshFailureCount)
+            assertEquals(null, sub.refreshRequestToken)
 
             val subNode = migratedDb.serverProfileDao().getById("v8-sub-node")
             assertNotNull(subNode)

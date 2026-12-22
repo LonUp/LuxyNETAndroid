@@ -182,9 +182,8 @@ class SubscriptionRefreshSchedulingTest {
         val intent = SubscriptionRefreshScheduler.refreshIntent(app, subscription.id)
         SubscriptionRefreshReceiver().onReceive(app, intent)
         withTimeout(20_000) {
-            while (triggerAt(subscription.id) == null) delay(50)
+            while ((triggerAt(subscription.id) ?: 0L) - SystemClock.elapsedRealtime() < 840_000L) delay(50)
         }
-        val firstRetry = triggerAt(subscription.id)
         val failed = requireNotNull(app.repository.getSubscription(subscription.id))
         assertEquals(1, failed.refreshFailureCount)
         assertEquals(subscription.lastUpdatedAt, failed.lastUpdatedAt)
@@ -194,7 +193,9 @@ class SubscriptionRefreshSchedulingTest {
         withTimeout(20_000) {
             while (triggerAt(subscription.id) == null) delay(50)
         }
-        assertEquals(firstRetry, triggerAt(subscription.id))
+        val rearmedDelay = requireNotNull(triggerAt(subscription.id)) - SystemClock.elapsedRealtime()
+        assertTrue("Re-armed retry delay was $rearmedDelay ms", rearmedDelay in 840_000L..901_000L)
+        assertEquals(failed, app.repository.getSubscription(subscription.id))
         assertEquals(1, server.requestCount)
     }
 

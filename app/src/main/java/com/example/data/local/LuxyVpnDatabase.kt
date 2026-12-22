@@ -174,6 +174,7 @@ abstract class LuxyVpnDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE subscriptions ADD COLUMN lastRefreshFailedAt INTEGER")
                 db.execSQL("ALTER TABLE subscriptions ADD COLUMN refreshFailureCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE subscriptions ADD COLUMN refreshRequestToken TEXT")
             }
         }
 
