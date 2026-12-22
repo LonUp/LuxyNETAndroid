@@ -22,12 +22,18 @@ import com.example.data.model.VerificationState
 import com.example.data.repository.LuxyVpnRepository
 import com.example.R
 import com.example.xraycore.TunnelConnectivityCheck
+import java.net.InetAddress
 import java.net.Proxy
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,6 +46,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.Robolectric
@@ -62,7 +69,7 @@ class TunnelReliabilityAndReconnectTest {
         database = Room.inMemoryDatabaseBuilder(context, LuxyVpnDatabase::class.java).build()
         repository = LuxyVpnRepository(database, SettingsDataStore(context))
         repository.updateSettings { StabilitySettings() }
-        server = MockWebServer().apply { start() }
+        server = MockWebServer().apply { start(InetAddress.getByName("127.0.0.1"), 0) }
     }
 
     @After
@@ -105,13 +112,13 @@ class TunnelReliabilityAndReconnectTest {
         context = context,
         repository = repository,
         connectivityCheck = TunnelConnectivityCheck(
-            endpoints = listOf(server.url("/check").toString()),
+            endpoints = listOf("http://127.0.0.1:${server.port}/check"),
             proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         ),
         exitCountryVerifier = ExitCountryVerifier(
-            endpoints = listOf(server.url("/exit").toString()),
+            endpoints = listOf("http://127.0.0.1:${server.port}/exit"),
             proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L,
@@ -244,6 +251,42 @@ class TunnelReliabilityAndReconnectTest {
                 tm.currentAttemptId() > initialAttempt
         }
         assertEquals(first.id, tm.telemetry.value.activeNode?.id)
+    }
+
+    @Test
+    fun secondNetworkHandoffKeepsSessionWhenItCancelsInFlightReachabilityProbe() = runBlocking {
+        val node = profile("rapid-handoffs")
+        saveProfiles(node)
+        val tm = createManager(recoveryDelay = { 10_000L })
+        val attempt = connectAndVerify(tm, listOf(node))
+        withContext(Dispatchers.IO) {
+            assertEquals("/check", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+            assertEquals("/exit", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+        }
+
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        enqueueCheck()
+        server.enqueue(MockResponse().setBody("ip=198.51.100.18\nloc=DE\n"))
+        tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Cellular", "cellular:first"))
+        val firstProbe = withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) }
+        assertEquals("The first handoff probe must be in flight", "/check", firstProbe?.path)
+
+        tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Wi-Fi", "wifi:latest"))
+        awaitUntil {
+            val state = tm.telemetry.value
+            state.connectionState != ConnectionState.CONNECTED || state.networkFingerprint == "wifi:latest"
+        }
+        val telemetry = tm.telemetry.value
+        assertEquals(
+            "Recovery recorded: ${ReflectionHelpers.getField<String>(tm, "lastRecoveryOriginalMessage")}",
+            ConnectionState.CONNECTED,
+            telemetry.connectionState
+        )
+        assertEquals("wifi:latest", telemetry.networkFingerprint)
+        assertEquals(VerificationState.VERIFIED, telemetry.verificationState)
+        assertEquals("198.51.100.18", telemetry.exitIp)
+        assertEquals(attempt, tm.currentAttemptId())
+        assertEquals(0, repository.getAllProfiles().single().consecutiveFailures)
     }
 
     @Test
@@ -654,9 +697,12 @@ class TunnelReliabilityAndReconnectTest {
         val tm = createManager()
         connectAndVerify(tm, listOf(node))
 
-        tm.disconnect("user disconnect")
-        assertEquals(ConnectionState.DISCONNECTING, tm.telemetry.value.connectionState)
-        tm.onAlwaysOnStart()
+        val disconnectLock = ReflectionHelpers.getField<Mutex>(tm, "tunnelMutex")
+        disconnectLock.withLock {
+            tm.disconnect("user disconnect")
+            assertEquals(ConnectionState.DISCONNECTING, tm.telemetry.value.connectionState)
+            tm.onAlwaysOnStart()
+        }
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.DISCONNECTED }
         delay(100L)
         assertEquals(ConnectionState.DISCONNECTED, tm.telemetry.value.connectionState)

@@ -37,10 +37,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -446,17 +448,22 @@ class TunnelManager internal constructor(
             txBytesPerSec = 0L
         )
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            if (!isCurrentAttempt(attempt) || !isCurrentRequest(request)) return@launch
+            val verification = coroutineContext.job
+            val isCurrentVerification = { ownsVerification(attempt, request, verification) }
+            if (!isCurrentVerification()) return@launch
             val profile = _telemetry.value.activeNode ?: return@launch
             val netFp = activeNetworkFingerprint()
             val connectivity = runCatching { connectivityCheck.check() }.getOrNull()
+            ensureActive()
+            if (!isCurrentVerification()) return@launch
             if (connectivity?.reachable != true) {
                 if (!networkAvailable) {
-                    waitForNetwork(attempt, request)
+                    waitForNetwork(isCurrentVerification)
                 } else {
                     onTunnelFailed(
                         attempt,
-                        connectivity?.safeMessage ?: "No server passed the secure connection check"
+                        connectivity?.safeMessage ?: "No server passed the secure connection check",
+                        isCurrentVerification
                     )
                 }
                 return@launch
@@ -466,15 +473,16 @@ class TunnelManager internal constructor(
                 exitCountryVerifier.verifyExit(
                     cacheKey = "${ConfigFingerprint.compute(profile)}|$netFp",
                     forceRefresh = forceExitRefresh,
-                    shouldCache = { isCurrentAttempt(attempt) && isCurrentRequest(request) }
+                    shouldCache = isCurrentVerification
                 )
             }.getOrNull()
+            if (!isCurrentVerification()) return@launch
             val targetCountry = lastSelectedCountryCode
             val verifiedCountry = exitResult?.countryCode
             val nowMs = System.currentTimeMillis()
             if (targetCountry != null && verifiedCountry != null && verifiedCountry != targetCountry) {
                 tunnelMutex.withLock {
-                    if (!isCurrentAttempt(attempt) || !isCurrentRequest(request)) return@withLock
+                    if (!isCurrentVerification()) return@withLock
                     val current = _telemetry.value.activeNode ?: return@withLock
                     val updated = ConfigurationHealthTracker.recordSuccess(
                         profile = current,
@@ -486,6 +494,7 @@ class TunnelManager internal constructor(
                         measurementType = MeasurementType.TUNNEL_CONNECT
                     )
                     runCatching { repository.updateProfileHealth(updated) }
+                    if (!isCurrentVerification()) return@withLock
                     rejectEstablishedCandidateLocked(request, "Server exited in a different country")
                 }
                 return@launch
@@ -500,7 +509,7 @@ class TunnelManager internal constructor(
             }.getOrNull()
 
             tunnelMutex.withLock {
-                if (!isCurrentAttempt(attempt) || !isCurrentRequest(request)) return@withLock
+                if (!isCurrentVerification()) return@withLock
                 val current = _telemetry.value.activeNode ?: return@withLock
                 val updated = ConfigurationHealthTracker.recordSuccess(
                     profile = current,
@@ -513,6 +522,7 @@ class TunnelManager internal constructor(
                 )
                 runCatching { repository.updateProfileHealth(updated) }
                 runCatching { repository.setActiveProfile(updated.id) }
+                if (!isCurrentVerification()) return@withLock
                 if (SystemClock.elapsedRealtime() >= connectionDeadlineMs &&
                     _telemetry.value.connectionState == ConnectionState.CONNECTING) {
                     startNextCandidateLocked(request, "Connection timed out; try again")
@@ -579,6 +589,9 @@ class TunnelManager internal constructor(
         job.start()
     }
 
+    private fun ownsVerification(attempt: Long, request: Long, job: Job): Boolean =
+        verificationJob === job && !job.isCancelled && isCurrentAttempt(attempt) && isCurrentRequest(request)
+
     private suspend fun rejectEstablishedCandidateLocked(request: Long, message: String) {
         if (_telemetry.value.connectionState == ConnectionState.CONNECTING) {
             startNextCandidateLocked(request, message)
@@ -594,13 +607,26 @@ class TunnelManager internal constructor(
         }
     }
 
-    @Synchronized
     internal fun onTunnelFailed(attempt: Long, message: String) {
-        if (!isCurrentAttempt(attempt) || lastHandledFailureAttempt == attempt) return
+        onTunnelFailed(attempt, message, isCurrentVerification = null)
+    }
+
+    @Synchronized
+    private fun claimTunnelFailure(attempt: Long): Boolean {
+        if (!isCurrentAttempt(attempt) || lastHandledFailureAttempt == attempt) return false
         lastHandledFailureAttempt = attempt
+        return true
+    }
+
+    private fun onTunnelFailed(attempt: Long, message: String, isCurrentVerification: (() -> Boolean)?) {
+        if (isCurrentVerification == null && !claimTunnelFailure(attempt)) return
         scope.launch {
             tunnelMutex.withLock {
                 if (!isCurrentAttempt(attempt)) return@withLock
+                // A newer handoff can replace this verification without replacing the connection attempt.
+                if (isCurrentVerification != null &&
+                    (!isCurrentVerification() || !claimTunnelFailure(attempt))
+                ) return@withLock
                 verificationJob?.cancel()
                 if (intentionalDisconnect) {
                     finishIntentionalDisconnectLocked(connectionRequests.get())
@@ -859,10 +885,10 @@ class TunnelManager internal constructor(
         )
     }
 
-    private fun waitForNetwork(attempt: Long, request: Long) {
+    private fun waitForNetwork(isCurrentVerification: () -> Boolean) {
         scope.launch {
             tunnelMutex.withLock {
-                if (!isCurrentAttempt(attempt) || !isCurrentRequest(request)) return@withLock
+                if (!isCurrentVerification()) return@withLock
                 enterWaitingForNetworkLocked()
             }
         }
@@ -913,44 +939,53 @@ class TunnelManager internal constructor(
                         vpnPostureAvailable = false
                     )
                     verificationJob?.cancel()
-                    val job = scope.launch {
+                    val job = scope.launch(start = CoroutineStart.LAZY) handoff@{
+                        val handoffJob = coroutineContext.job
+                        val isCurrentHandoff = {
+                            ownsVerification(attempt, request, handoffJob) &&
+                                !intentionalDisconnect && lastNetworkSnapshot == snapshot &&
+                                _telemetry.value.connectionState == ConnectionState.CONNECTED
+                        }
                         val result = runCatching { connectivityCheck.check() }.getOrNull()
+                        ensureActive()
+                        if (!isCurrentHandoff()) return@handoff
                         if (result?.reachable != true) {
                             onTunnelFailed(
                                 attempt,
-                                result?.safeMessage ?: "Tunnel connectivity was lost after a network change"
+                                result?.safeMessage ?: "Tunnel connectivity was lost after a network change",
+                                isCurrentVerification = isCurrentHandoff
                             )
                         } else {
-                            refreshVerificationAfterNetworkChange(attempt, request, snapshot, result?.latencyMs)
+                            refreshVerificationAfterNetworkChange(request, snapshot, result.latencyMs, isCurrentHandoff)
                         }
                     }
                     verificationJob = job
+                    job.start()
                 }
             }
         }
     }
 
     private suspend fun refreshVerificationAfterNetworkChange(
-        attempt: Long,
         request: Long,
         snapshot: NetworkSnapshot,
-        latencyMs: Int?
+        latencyMs: Int?,
+        isCurrentHandoff: () -> Boolean
     ) {
         val profile = _telemetry.value.activeNode ?: return
         val exitResult = runCatching {
             exitCountryVerifier.verifyExit(
                 cacheKey = "${ConfigFingerprint.compute(profile)}|${snapshot.fingerprint}",
                 forceRefresh = true,
-                shouldCache = { isCurrentAttempt(attempt) && isCurrentRequest(request) }
+                shouldCache = isCurrentHandoff
             )
         }.getOrNull()
+        if (!isCurrentHandoff()) return
         val country = exitResult?.countryCode
         val targetCountry = lastSelectedCountryCode
         if (targetCountry != null && country != null && country != targetCountry) {
             tunnelMutex.withLock {
-                if (!isCurrentAttempt(attempt) || !isCurrentRequest(request) ||
-                    _telemetry.value.connectionState != ConnectionState.CONNECTED
-                ) return@withLock
+                if (!isCurrentHandoff()) return@withLock
                 val current = _telemetry.value.activeNode ?: return@withLock
                 val updated = ConfigurationHealthTracker.recordSuccess(
                     profile = current,
@@ -962,6 +997,7 @@ class TunnelManager internal constructor(
                     measurementType = MeasurementType.TUNNEL_CONNECT
                 )
                 runCatching { repository.updateProfileHealth(updated) }
+                if (!isCurrentHandoff()) return@withLock
                 val message = "Server exited in a different country"
                 val classified = ErrorClassifier.classify(message, activeProfile = updated)
                 beginRecoveryLocked(request, updated, message, classified, immediate = false)
@@ -978,9 +1014,7 @@ class TunnelManager internal constructor(
             )
         }.getOrNull()
         tunnelMutex.withLock {
-            if (!isCurrentAttempt(attempt) || !isCurrentRequest(request) ||
-                _telemetry.value.connectionState != ConnectionState.CONNECTED
-            ) return@withLock
+            if (!isCurrentHandoff()) return@withLock
             val current = _telemetry.value.activeNode ?: return@withLock
             val updated = ConfigurationHealthTracker.recordSuccess(
                 profile = current,
@@ -992,6 +1026,7 @@ class TunnelManager internal constructor(
                 measurementType = MeasurementType.TUNNEL_CONNECT
             )
             runCatching { repository.updateProfileHealth(updated) }
+            if (!isCurrentHandoff()) return@withLock
             val exitVerified = !country.isNullOrBlank()
             val dnsProtected = leakResult?.dnsVerified == true
             val ipv6Protected = leakResult?.ipv6Routed == true
@@ -1200,9 +1235,9 @@ class TunnelManager internal constructor(
         maxReconnectAttempts = 0
     )
 
-    fun onAlwaysOnStart() {
-        if (isTunnelActiveOrConnecting()) return
-        scope.launch {
+    internal fun onAlwaysOnStart(): Job? {
+        if (isTunnelActiveOrConnecting()) return null
+        return scope.launch {
             tunnelMutex.withLock {
                 if (isTunnelActiveOrConnecting()) return@withLock
                 intentionalDisconnect = false

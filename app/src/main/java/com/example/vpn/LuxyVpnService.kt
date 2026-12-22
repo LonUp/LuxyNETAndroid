@@ -44,6 +44,9 @@ class LuxyVpnService : VpnService() {
     @Volatile private var destroyed = false
     private val notificationLock = Any()
     private var notificationState: ConnectionState? = null
+    private var pendingAlwaysOnStart: AlwaysOnStart? = null
+
+    private class AlwaysOnStart(val idleState: ConnectionState)
 
     private val tunnelManager: TunnelManager?
         get() = (application as? LuxyVpnApplication)?.tunnelManager
@@ -56,10 +59,10 @@ class LuxyVpnService : VpnService() {
         super.onCreate()
         VpnSocketProtector.attach(this)
         createNotificationChannel()
-        serviceScope.launch {
+        serviceScope.launch(Dispatchers.Main) {
             val manager = tunnelManager ?: return@launch
             manager.telemetry.map { it.connectionState }.distinctUntilChanged().collect {
-                updateForegroundNotification(manager.telemetry.value.connectionState)
+                updateForegroundNotification(manager)
             }
         }
     }
@@ -82,9 +85,7 @@ class LuxyVpnService : VpnService() {
                 val command = intent ?: return START_NOT_STICKY
                 val mtu = command.getIntExtra(EXTRA_MTU, 1400).coerceIn(1280, 1500)
                 val attempt = command.getLongExtra(EXTRA_ATTEMPT_ID, -1L)
-                startForegroundNotification(
-                    tunnelManager?.telemetry?.value?.connectionState ?: ConnectionState.CONNECTING
-                )
+                startForegroundNotification(tunnelManager)
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         val manager = tunnelManager
@@ -108,13 +109,7 @@ class LuxyVpnService : VpnService() {
                 if (manager == null) {
                     stopSelf(startId)
                 } else {
-                    // Always-on boot shows "Connecting" (the tunnel is about to start),
-                    // never the stale pre-boot "Disconnected" state.
-                    val state = manager.telemetry.value.connectionState
-                    startForegroundNotification(
-                        if (manager.isTunnelActiveOrConnecting()) state else ConnectionState.CONNECTING
-                    )
-                    manager.onAlwaysOnStart()
+                    startForegroundNotification(manager, alwaysOn = true)
                 }
             }
             else -> stopSelf(startId)
@@ -221,6 +216,7 @@ class LuxyVpnService : VpnService() {
         closeTunnel()
         synchronized(notificationLock) {
             notificationState = null
+            pendingAlwaysOnStart = null
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
@@ -238,15 +234,44 @@ class LuxyVpnService : VpnService() {
         }
     }
 
-    private fun startForegroundNotification(state: ConnectionState) = synchronized(notificationLock) {
-        startForeground(NOTIFICATION_ID, buildNotification(state))
-        notificationState = state
-        updateForegroundNotification(tunnelManager?.telemetry?.value?.connectionState ?: state)
-    }
-
-    private fun updateForegroundNotification(state: ConnectionState) {
+    private fun startForegroundNotification(manager: TunnelManager?, alwaysOn: Boolean = false) =
         synchronized(notificationLock) {
-            if (notificationState == null || notificationState == state || destroyed) return
+            val state = manager?.telemetry?.value?.connectionState ?: ConnectionState.CONNECTING
+            val pending = if (alwaysOn && (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR)) {
+                AlwaysOnStart(state)
+            } else {
+                null
+            }
+            pendingAlwaysOnStart = pending
+            val initialState = if (pending != null) ConnectionState.CONNECTING else state
+            startForeground(NOTIFICATION_ID, buildNotification(initialState))
+            notificationState = initialState
+
+            if (pending != null && manager != null) {
+                val startup = manager.onAlwaysOnStart()
+                if (startup == null) {
+                    pendingAlwaysOnStart = null
+                } else {
+                    // Reconcile on completion even if startup ends in the same idle state.
+                    startup.invokeOnCompletion {
+                        synchronized(notificationLock) {
+                            if (pendingAlwaysOnStart === pending) {
+                                pendingAlwaysOnStart = null
+                                updateForegroundNotification(manager)
+                            }
+                        }
+                    }
+                }
+            }
+            updateForegroundNotification(manager)
+        }
+
+    private fun updateForegroundNotification(manager: TunnelManager?) {
+        synchronized(notificationLock) {
+            val state = manager?.telemetry?.value?.connectionState ?: return
+            if (notificationState == null || destroyed || pendingAlwaysOnStart?.idleState == state) return
+            pendingAlwaysOnStart = null
+            if (notificationState == state) return
             getSystemService(NotificationManager::class.java)
                 ?.notify(NOTIFICATION_ID, buildNotification(state))
             notificationState = state
