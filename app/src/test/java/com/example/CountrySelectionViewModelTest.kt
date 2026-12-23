@@ -2,6 +2,7 @@ package com.example
 
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.ConnectionTarget
+import com.example.core.DirectRoutingMode
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.model.ConnectionState
@@ -94,6 +95,44 @@ class CountrySelectionViewModelTest {
 
             freshRepo.updateSettings { it.copy(selectedCountryCode = null) }
             assertNull(app.repository.getSettings().selectedCountryCode)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun trafficControlsPersistIndependentlyAndClearOnlyDeviceAppSelections() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<LuxyVpnApplication>()
+        app.repository.updateSettings(ConnectionTarget.Country("DE")::applyTo)
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val vm = LuxyVpnViewModel(app)
+        try {
+            val initial = withTimeout(5_000) { vm.settings.first { it.selectedCountryCode == "DE" } }
+            assertEquals(DirectRoutingMode.AUTOMATIC, initial.directRoutingMode)
+            assertTrue(initial.bypassLan)
+            assertTrue(initial.blockAds)
+            assertTrue(initial.excludedAppPackages.isEmpty())
+            val pending = listOf(
+                vm.setDirectRoutingMode(DirectRoutingMode.PROXY_ALL), vm.setBypassLan(false), vm.setBlockAds(false),
+                vm.setAppExcluded("com.example.selected", true), vm.setAppExcluded("com.example.missing", true),
+                vm.setAppExcluded(app.packageName, true)
+            )
+            pending.forEach { it.join() }
+            val fresh = LuxyVpnRepository(app.database, SettingsDataStore(app)).getSettings()
+            assertEquals("DE", fresh.selectedCountryCode)
+            assertEquals(DirectRoutingMode.PROXY_ALL, fresh.directRoutingMode)
+            assertFalse(fresh.bypassLan)
+            assertFalse(fresh.blockAds)
+            assertEquals(setOf("com.example.selected", "com.example.missing"), fresh.excludedAppPackages)
+            val shown = withTimeout(5_000) { vm.settings.first { it.excludedAppPackages == fresh.excludedAppPackages } }
+            assertEquals(fresh.directRoutingMode, shown.directRoutingMode)
+            assertFalse(vm.trafficRulesPendingReconnect.value)
+            vm.setAppExcluded("com.example.missing", false).join()
+            assertEquals(setOf("com.example.selected"), app.repository.getSettings().excludedAppPackages)
+            vm.clearAppExclusions().join()
+            assertEquals(fresh.copy(excludedAppPackages = emptySet()), app.repository.getSettings())
+        } finally {
+            vm.viewModelScope.cancel()
+            Dispatchers.resetMain()
         }
     }
 

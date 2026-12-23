@@ -130,12 +130,15 @@ fun LuxyVpnApp(
     val selecting by viewModel.isSelectingFastestServer.collectAsStateWithLifecycle()
     val notice by viewModel.uiNotice.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    val trafficSnackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
     val locale = LocalConfiguration.current.locales[0]
     val language = locale.language
     val emptyClipboard = stringResource(R.string.minimal_empty_clipboard)
     var showSubscriptions by rememberSaveable { mutableStateOf(false) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showTrafficRules by rememberSaveable { mutableStateOf(false) }
+    var showAppExclusions by rememberSaveable { mutableStateOf(false) }
     val canManageSubscriptions = (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) &&
         !selecting && !permissionPending
     BackHandler(enabled = showSubscriptions) { showSubscriptions = false }
@@ -148,9 +151,10 @@ fun LuxyVpnApp(
         )
         return
     }
-    LaunchedEffect(notice, language) {
+    LaunchedEffect(notice, language, showTrafficRules) {
         val message = notice ?: return@LaunchedEffect
-        snackbar.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
+        val host = if (showTrafficRules) trafficSnackbar else snackbar
+        host.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
         if (viewModel.uiNotice.value == message) viewModel.clearUiNotice()
     }
     pendingTargetSwitch?.let { pending ->
@@ -160,6 +164,21 @@ fun LuxyVpnApp(
             onConfirm = { viewModel.confirmTargetSwitch() },
             onDismiss = viewModel::dismissTargetSwitch
         )
+    }
+
+    if (showAppExclusions) {
+        val pending by viewModel.trafficRulesPendingReconnect.collectAsStateWithLifecycle()
+        AppExclusionsOverlay(
+            excludedPackages = settings.excludedAppPackages,
+            pendingReconnect = pending,
+            canReconnect = state == ConnectionState.CONNECTED,
+            snackbar = trafficSnackbar,
+            onChange = { name, excluded -> viewModel.setAppExcluded(name, excluded) },
+            onClear = { viewModel.clearAppExclusions() },
+            onReconnect = { viewModel.reconnectWithTrafficRules() },
+            onBack = { showAppExclusions = false }
+        )
+        return
     }
 
     if (showSubscriptions) {
@@ -294,6 +313,7 @@ fun LuxyVpnApp(
         snackbar = snackbar,
         onConnect = onRequestConnect,
         onSubscriptions = { showSubscriptions = true },
+        onTrafficRules = { showTrafficRules = true },
         selectedCountry = selectedCountry,
         availableCountries = availableCountries,
         countryCounts = matchingCountsByCountry,
@@ -314,6 +334,21 @@ fun LuxyVpnApp(
         detailsExpanded = detailsExpanded,
         onToggleDetailsExpanded = viewModel::toggleDetailsExpanded
     )
+    if (showTrafficRules) {
+        val pending by viewModel.trafficRulesPendingReconnect.collectAsStateWithLifecycle()
+        TrafficRulesSheet(
+            settings = settings,
+            telemetry = homeTelemetry,
+            pendingReconnect = pending,
+            snackbar = trafficSnackbar,
+            onSelectMode = { viewModel.setDirectRoutingMode(it) },
+            onBypassLan = { viewModel.setBypassLan(it) },
+            onBlockAds = { viewModel.setBlockAds(it) },
+            onManageExclusions = { showAppExclusions = true },
+            onReconnect = { viewModel.reconnectWithTrafficRules() },
+            onDismiss = { showTrafficRules = false }
+        )
+    }
 }
 
 /** One task per action: connect or manage subscriptions. No technical clutter. */
@@ -327,6 +362,7 @@ internal fun MinimalHome(
     snackbar: SnackbarHostState,
     onConnect: () -> Unit,
     onSubscriptions: (() -> Unit)? = null,
+    onTrafficRules: (() -> Unit)? = null,
     selectedCountry: CountryOption? = null,
     availableCountries: List<CountryOption> = emptyList(),
     selectedCountryAvailable: Boolean = true,
@@ -662,6 +698,11 @@ internal fun MinimalHome(
                 }
                 Spacer(Modifier.weight(1f))
 
+                if (onTrafficRules != null) {
+                    TextButton(onClick = onTrafficRules, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.traffic_rules_title))
+                    }
+                }
                 if (totalStoredCount == 0 && serverCount == 0) {
                     Row(
                         modifier = Modifier.padding(bottom = 8.dp),

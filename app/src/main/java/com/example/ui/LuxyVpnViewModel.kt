@@ -14,6 +14,7 @@ import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
+import com.example.core.DirectRoutingMode
 import com.example.core.failureMessage
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
@@ -121,6 +122,12 @@ class LuxyVpnViewModel internal constructor(
         .map { it.toHomeSnapshot() }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, telemetry.value.toHomeSnapshot())
+
+    internal val trafficRulesPendingReconnect: StateFlow<Boolean> = combine(
+        settings,
+        homeTelemetry.map { it.trafficPolicy }.distinctUntilChanged()
+    ) { saved, active -> active?.matches(saved) == false }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val smartCleanupPlan: StateFlow<SmartCleanupPlan> = combine(
         allProfiles,
@@ -448,6 +455,53 @@ class LuxyVpnViewModel internal constructor(
         if (failure !is SettingsUnavailableException && failure !is RestoreReconciliationException) return false
         showNotice(checkNotNull(failure.message))
         return true
+    }
+
+    internal fun setDirectRoutingMode(mode: DirectRoutingMode): Job =
+        saveTrafficRules { it.copy(directRoutingMode = mode) }
+
+    internal fun setBypassLan(enabled: Boolean): Job = saveTrafficRules { it.copy(bypassLan = enabled) }
+
+    internal fun setBlockAds(enabled: Boolean): Job = saveTrafficRules { it.copy(blockAds = enabled) }
+
+    internal fun setAppExcluded(packageName: String, excluded: Boolean): Job = saveTrafficRules { current ->
+        if (packageName == app.packageName) current
+        else current.copy(
+            excludedAppPackages = if (excluded) current.excludedAppPackages + packageName
+                else current.excludedAppPackages - packageName
+        )
+    }
+
+    internal fun clearAppExclusions(): Job = saveTrafficRules { it.copy(excludedAppPackages = emptySet()) }
+
+    private fun saveTrafficRules(transform: (StabilitySettings) -> StabilitySettings): Job = viewModelScope.launch {
+        operation.withLock {
+            try {
+                repository.reconcilePendingRestore()
+                repository.updateSettings(transform)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!reportSettingsFailure(failure)) showNotice("Could not save traffic rules")
+            }
+        }
+    }
+
+    internal fun reconnectWithTrafficRules(): Job {
+        val request = tunnelManager.currentRequestId()
+        return viewModelScope.launch {
+            operation.withLock {
+                try {
+                    val plan = tunnelManager.reconnectWithTrafficRules(request) ?: return@launch
+                    val failure = plan.failureMessage
+                    if (failure != null) showNotice(failure) else _sourceChangePendingReconnect.value = false
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (!reportSettingsFailure(failure)) showNotice("Could not select a server. Try again")
+                }
+            }
+        }
     }
 
     fun setSubscriptionEnabledForConnection(id: String, enabled: Boolean) {
@@ -954,6 +1008,8 @@ class LuxyVpnViewModel internal constructor(
         dualStackRoutesPresent = dualStackRoutesPresent,
         alwaysOnEnabled = alwaysOnEnabled,
         lockdownEnabled = lockdownEnabled,
+        trafficPolicy = trafficPolicy,
+        appliedExcludedAppCount = appliedExcludedAppCount,
         verificationState = verificationState,
         lastError = lastError,
         lastErrorTechnicalDetail = lastErrorTechnicalDetail
