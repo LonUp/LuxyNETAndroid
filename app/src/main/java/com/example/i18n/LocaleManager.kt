@@ -2,6 +2,7 @@ package com.example.i18n
 
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.core.content.edit
 import java.util.Locale
 
@@ -30,6 +31,10 @@ object LocaleManager {
             putString(KEY_TAG, safe)
         }
     }
+
+    /** Android's system configuration is independent of the app's wrapped context and JVM locale. */
+    internal fun systemLocale(): Locale =
+        runCatching { Resources.getSystem().configuration.locales[0] }.getOrNull() ?: Locale.ROOT
 
     /** Wraps the base context with the stored locale and its layout direction. */
     fun wrap(base: Context): Context {

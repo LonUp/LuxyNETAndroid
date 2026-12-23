@@ -1,5 +1,10 @@
 package com.example
 
+import android.content.Context
+import android.content.res.Configuration
+import android.content.res.Resources
+import androidx.test.core.app.ApplicationProvider
+import com.example.i18n.LocaleManager
 import com.example.xraycore.BuiltInRegion
 import java.util.Locale
 import java.util.TimeZone
@@ -86,6 +91,29 @@ class BuiltInRegionTest {
         }
     }
 
+    @Test
+    @Suppress("DEPRECATION")
+    fun utcUsesSystemCountryAfterWrappingEitherUiLanguage() {
+        val system = Resources.getSystem()
+        val originalConfiguration = Configuration(system.configuration)
+        val originalLocale = Locale.getDefault()
+        val app = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            system.updateConfiguration(Configuration(originalConfiguration).apply {
+                setLocale(Locale.CANADA)
+            }, system.displayMetrics)
+            for (tag in listOf("fa", "en")) {
+                LocaleManager.setTag(app, tag)
+                val wrapped = LocaleManager.wrap(app)
+                assertEquals(tag, wrapped.resources.configuration.locales[0].language)
+                assertEquals("", Locale.getDefault().country)
+                assertEquals("ca", BuiltInRegion.country(timeZoneId = "UTC"))
+            }
+        } finally {
+            system.updateConfiguration(originalConfiguration, system.displayMetrics)
+            Locale.setDefault(originalLocale)
+        }
+    }
     @Test
     @Config(sdk = [24])
     fun minimumAndroidVersionSupportsIcuRegionInference() {

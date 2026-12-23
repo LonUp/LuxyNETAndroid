@@ -4,10 +4,25 @@ import com.example.data.local.ServerProfileEntity
 import com.example.data.model.CountryConfidence
 import com.example.data.model.CountrySource
 import com.example.data.model.HealthPolicy
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
+
+internal class EndpointDnsResolver(
+    private val lookup: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+) {
+    suspend fun resolve(host: String): List<InetAddress> = try {
+        withTimeoutOrNull(1_500L) { workers.await { lookup(host) } }.orEmpty()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private companion object {
+        val workers = BlockingTasks("luxy-endpoint-dns", workers = 2, queueCapacity = 8)
+    }
+}
 
 /**
  * Layered country detection:
@@ -17,13 +32,7 @@ import java.net.InetAddress
  */
 class CountryDetector(
     private val geoIpLookup: (InetAddress) -> String? = { null },
-    private val dnsResolver: suspend (String) -> List<InetAddress> = { host ->
-        withTimeoutOrNull(1_500L) {
-            withContext(Dispatchers.IO) {
-                runCatching { InetAddress.getAllByName(host).toList() }.getOrDefault(emptyList())
-            }
-        }.orEmpty()
-    }
+    private val dnsResolver: suspend (String) -> List<InetAddress> = EndpointDnsResolver()::resolve
 ) {
     data class DetectionResult(
         val countryCode: String?,

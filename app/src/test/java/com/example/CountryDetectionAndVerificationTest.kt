@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.CdnAndAnycastDetector
 import com.example.core.CountryDetector
+import com.example.core.EndpointDnsResolver
 import com.example.core.ExitCountryVerifier
 import com.example.core.GeoIpDatabase
 import com.example.data.local.LuxyVpnDatabase
@@ -20,7 +21,11 @@ import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
 import com.example.vpn.TunnelManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -37,6 +42,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.net.InetAddress
 import java.net.Proxy
+import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -100,6 +106,26 @@ class CountryDetectionAndVerificationTest {
         assertNull(geoDb.lookupCountry("::1"))
     }
 
+    @Test
+    fun cancellingEndpointEnrichmentDoesNotJoinTheBlockingResolver() = runBlocking {
+        val entered = CompletableDeferred<Boolean>()
+        val release = CountDownLatch(1)
+        val resolver = EndpointDnsResolver {
+            entered.complete(Thread.currentThread().isDaemon)
+            release.await()
+            emptyList()
+        }
+        val detector = CountryDetector(dnsResolver = resolver::resolve)
+        val result = async { detector.detectWithEndpointGeoIp(node("slow", "unlabeled", "slow.example")) }
+        try {
+            assertTrue(withTimeout(5_000) { entered.await() })
+            withTimeout(5_000) { result.cancelAndJoin() }
+            assertEquals(1L, release.count)
+            assertTrue(result.isCancelled)
+        } finally {
+            release.countDown()
+        }
+    }
     @Test
     fun cdnAnycastAndMultiHopAreNotMisattributedByEndpointGeoIp() = runBlocking {
         val geoDb = GeoIpDatabase.fromCidrs(

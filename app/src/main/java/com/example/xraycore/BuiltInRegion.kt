@@ -1,6 +1,7 @@
 package com.example.xraycore
 
 import android.icu.util.TimeZone as IcuTimeZone
+import com.example.i18n.LocaleManager
 import java.util.Locale
 import java.util.TimeZone
 
@@ -44,7 +45,7 @@ object BuiltInRegion {
      */
     fun country(
         timeZoneId: String = TimeZone.getDefault().id,
-        locale: Locale = Locale.getDefault()
+        locale: Locale = LocaleManager.systemLocale()
     ): String? {
         val localeCountry = supportedCountry(locale.country)
         // This legacy name explicitly spans two countries, unlike the GB and Eire aliases.
