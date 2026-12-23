@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Authoritative local release gate (hosted GitHub Actions is disabled — billing).
 # Fails fast, in order: clean tree & tag → unit tests → lint → release build →
-# per-APK metadata/signature verification → report.
+# per-APK metadata/signature/alignment verification → report.
 #
 # Credentials and host limits are passed via the environment, never committed:
 #   KEYSTORE_PATH, STORE_PASSWORD, KEY_PASSWORD, KEY_ALIAS  — release signing
 #   GATE_JAVA_OPTS   (default: -Xmx1536m -XX:MaxMetaspaceSize=512m)
 #   GATE_MAX_WORKERS (default: 1)
+#   GATE_OFFLINE     (default: 1; set to 0 to populate a cold Gradle cache)
+#   GRADLE_JAVA_HOME (optional full JDK for the Gradle daemon)
 #
 # Usage: scripts/release-gate.sh [tag]
 #   tag optional; if given it must be an annotated/lightweight tag pointing at HEAD.
@@ -22,25 +24,35 @@ mkdir -p "$JAVA_TMP"
 
 GRADLE="${GRADLE:-./gradlew}"
 JAVA_HOME="${JAVA_HOME:?Set JAVA_HOME to the JDK used for the build}"
+export JAVA_HOME
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:?Set ANDROID_SDK_ROOT}"
 GRADLE_USER_HOME="${GRADLE_USER_HOME:?Set GRADLE_USER_HOME}"
 export GRADLE_USER_HOME
 export JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$JAVA_TMP"
-GRADLE_FLAGS=(--no-daemon --console=plain --offline
+GRADLE_FLAGS=(--no-daemon --console=plain
   "--max-workers=${GATE_MAX_WORKERS:-1}" --no-parallel)
 GRADLE_JVM_OPTS="${GATE_JAVA_OPTS:--Xmx1536m -XX:MaxMetaspaceSize=512m} -Dfile.encoding=UTF-8"
-export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.jvmargs=$GRADLE_JVM_OPTS"
+GRADLE_FLAGS+=("-Dorg.gradle.jvmargs=$GRADLE_JVM_OPTS")
+if [ -n "${GRADLE_JAVA_HOME:-}" ]; then
+  GRADLE_FLAGS+=("-Dorg.gradle.java.home=$GRADLE_JAVA_HOME")
+fi
 
 step() { printf '\n=== %s ===\n' "$1" >&2; }
 
 die() { printf '\nGATE FAILED: %s\n' "$1" >&2; exit 1; }
+
+case "${GATE_OFFLINE:-1}" in
+  1) GRADLE_FLAGS+=(--offline) ;;
+  0) ;;
+  *) die "GATE_OFFLINE must be 0 or 1" ;;
+esac
 
 # --- 1. tree & tag ----------------------------------------------------------
 step "Clean tree and tag"
 [ -z "$(git status --porcelain)" ] || die "worktree is dirty: $(git status --porcelain | head -3)"
 TAG="${1:-}"
 if [ -n "$TAG" ]; then
-  [ "$(git rev-parse "$TAG" 2>/dev/null || echo x)" = "$(git rev-parse HEAD)" ] \
+  [ "$(git rev-parse --verify "refs/tags/${TAG}^{commit}" 2>/dev/null)" = "$(git rev-parse HEAD)" ] \
     || die "tag $TAG does not point at HEAD ($(git rev-parse --short HEAD))"
 fi
 COMMIT=$(git rev-parse HEAD)
@@ -136,12 +148,16 @@ for apk in "${APKS[@]}"; do
     | grep "certificate SHA-256" | awk '{print tolower($NF)}') \
     || die "apksigner failed on $name"
   [ "$cert" = "$EXPECTED_CERT" ] || die "$name: cert $cert != expected $EXPECTED_CERT"
+  if ! "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"; then
+    echo "$name  zipalign=failed" >> "$REPORT"
+    die "$name: ZIP alignment verification failed"
+  fi
   size=$(stat -c %s "$apk")
   sha=$(sha256sum "$apk" | awk '{print $1}')
-  echo "$name  size=$size  versionCode=$vc  versionName=$vn  sha256=$sha  cert=$cert" >> "$REPORT"
+  echo "$name  size=$size  versionCode=$vc  versionName=$vn  sha256=$sha  cert=$cert  zipalign=ok" >> "$REPORT"
   echo "$name: versionCode=$vc versionName=$vn size=$size"
   echo "  sha256=$sha"
-  echo "  cert ok"
+  echo "  cert and ZIP alignment ok"
 done
 
 echo

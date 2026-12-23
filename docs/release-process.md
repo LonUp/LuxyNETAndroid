@@ -35,8 +35,12 @@ The script, in order (exit 1 on the first failure):
 | 2 | `:app:testDebugUnitTest` — each failing class is selected for one retry with `--rerun-tasks`. If the retry passes, the full suite runs again. The final report must contain executed tests and no failures or errors |
 | 3 | `:app:lintDebug` — 0 errors required |
 | 4 | `:app:assembleRelease` (R8, ABI splits, signed) |
-| 5 | every APK: `aapt2 dump badging` versionCode/versionName must match `app/build.gradle.kts`; `apksigner verify --print-certs` cert SHA-256 must equal `d2bdce80…f03e74` |
-| 6 | writes `release-gate-<version>.txt` (commit, tag, test counts, lint summary, APK sizes + SHA-256, cert) in the repo root (gitignored) |
+| 5 | every APK: `aapt2 dump badging` versionCode/versionName must match `app/build.gradle.kts`; `apksigner verify --print-certs` cert SHA-256 must equal `d2bdce80…f03e74`; `zipalign -c -P 16 4` must pass |
+| 6 | writes `release-gate-<version>.txt` (commit, tag, test counts, lint summary, APK sizes + SHA-256, cert, ZIP alignment) in the repo root (gitignored) |
+
+Gradle defaults to offline mode (`GATE_OFFLINE=1`). Set `GATE_OFFLINE=0` when the cache
+needs dependencies. Set `GRADLE_JAVA_HOME` to use a full JDK for Gradle when the launcher
+uses a runtime-only `JAVA_HOME`.
 
 Host limits come from the environment (`GATE_MAX_WORKERS=1` with `--no-parallel`,
 `GATE_JAVA_OPTS` defaulting to `-Xmx1536m -XX:MaxMetaspaceSize=512m`,
