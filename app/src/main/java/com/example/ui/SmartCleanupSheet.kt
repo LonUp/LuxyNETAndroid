@@ -67,6 +67,7 @@ import androidx.compose.ui.platform.testTag
 import com.example.R
 import com.example.core.ConfigIdentityLabel
 import com.example.core.ErrorClassifier
+import com.example.core.SmartCleanupAnalyzer
 import com.example.data.model.ErrorCategory
 import com.example.data.model.SmartCleanupCategory
 import com.example.data.model.SmartCleanupGroup
@@ -112,9 +113,12 @@ fun SmartCleanupSheet(
     val colors = LocalLuxyColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val suggestedCount = plan.totalSuggested
+    val reviewKeys = remember(plan) {
+        plan.groups.flatMap { it.items }.associate { it.profile.id to SmartCleanupAnalyzer.reviewKey(it) }
+    }
     var selectedTab by rememberSaveable { mutableIntStateOf(TAB_SUGGESTIONS) }
-    var selectedItemIds by rememberSaveable(stateSaver = StringSetSaver) {
-        mutableStateOf(defaultSelection(plan))
+    var selectedReviewKeys by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf(defaultSelection(plan, reviewKeys))
     }
     var selectedTrashIds by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(emptySet())
@@ -125,15 +129,17 @@ fun SmartCleanupSheet(
     var selectedTrashDetailId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingPermanentDeleteIds by remember { mutableStateOf<List<String>?>(null) }
 
-    androidx.compose.runtime.LaunchedEffect(plan) {
-        val validIds = plan.groups.asSequence().flatMap { it.items.asSequence() }.map { it.profile.id }.toSet()
-        selectedItemIds = selectedItemIds.filterTo(HashSet()) { it in validIds }
+    androidx.compose.runtime.LaunchedEffect(reviewKeys) {
+        selectedReviewKeys = selectedReviewKeys.intersect(reviewKeys.values.toSet())
     }
     androidx.compose.runtime.LaunchedEffect(trashEntries) {
         val validTrashIds = trashEntries.mapTo(HashSet()) { it.id }
         selectedTrashIds = selectedTrashIds.filterTo(HashSet()) { it in validTrashIds }
     }
 
+    val selectedItemIds = remember(reviewKeys, selectedReviewKeys) {
+        reviewKeys.filterValues { it in selectedReviewKeys }.keys
+    }
     val selectedItems = remember(plan, selectedItemIds) {
         plan.groups.asSequence()
             .flatMap { it.items.asSequence() }
@@ -218,19 +224,19 @@ fun SmartCleanupSheet(
                     selectedItemIds = selectedItemIds,
                     expandedCategories = expandedCategories,
                     onToggleGroup = { group ->
-                        val ids = group.items.map { it.profile.id }.toSet()
-                        selectedItemIds = if (ids.isNotEmpty() && ids.all { it in selectedItemIds }) {
-                            selectedItemIds - ids
+                        val keys = group.items.mapTo(HashSet()) { reviewKeys.getValue(it.profile.id) }
+                        selectedReviewKeys = if (keys.all { it in selectedReviewKeys }) {
+                            selectedReviewKeys - keys
                         } else {
-                            selectedItemIds + ids
+                            selectedReviewKeys + keys
                         }
                     },
                     onToggleItem = { item ->
-                        val id = item.profile.id
-                        selectedItemIds = if (id in selectedItemIds) {
-                            selectedItemIds - id
+                        val key = reviewKeys.getValue(item.profile.id)
+                        selectedReviewKeys = if (key in selectedReviewKeys) {
+                            selectedReviewKeys - key
                         } else {
-                            selectedItemIds + id
+                            selectedReviewKeys + key
                         }
                     },
                     onTogglePreview = { category ->
@@ -275,7 +281,7 @@ fun SmartCleanupSheet(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             onDismissSuggestions(selectedItems)
-                            selectedItemIds = emptySet()
+                            selectedReviewKeys = emptySet()
                         },
                         enabled = selectedItems.isNotEmpty(),
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
@@ -295,7 +301,7 @@ fun SmartCleanupSheet(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             onMoveToTrash(selectedItems)
-                            selectedItemIds = emptySet()
+                            selectedReviewKeys = emptySet()
                         },
                         enabled = selectedItems.isNotEmpty(),
                         shape = RoundedCornerShape(12.dp),
@@ -454,10 +460,10 @@ fun SmartCleanupSheet(
     }
 }
 
-private fun defaultSelection(plan: SmartCleanupPlan): Set<String> =
+private fun defaultSelection(plan: SmartCleanupPlan, reviewKeys: Map<String, String>): Set<String> =
     plan.groups
         .filter { it.defaultSelected }
-        .flatMap { group -> group.items.map { it.profile.id } }
+        .flatMap { group -> group.items.map { reviewKeys.getValue(it.profile.id) } }
         .toSet()
 
 @Composable

@@ -11,6 +11,7 @@ import com.example.data.model.SmartCleanupGroup
 import com.example.data.model.SmartCleanupItem
 import com.example.data.model.SmartCleanupPlan
 import com.example.data.model.SourceType
+import org.json.JSONArray
 
 /**
  * Pure, deterministic analysis of the stored library into non-overlapping cleanup suggestions.
@@ -50,27 +51,38 @@ object SmartCleanupAnalyzer {
     fun dismissalKey(item: SmartCleanupItem): String =
         "${item.category.name}:${item.profile.id}:${item.keeperId.orEmpty()}:${item.profile.consecutiveFailures}:${item.profile.disabledAt ?: 0L}"
 
+    /** A review applies to this configuration and this reason, even if the same ID is reused. */
+    fun reviewKey(item: SmartCleanupItem): String {
+        val profile = item.profile
+        return JSONArray(listOf(
+            profile.id, profile.sourceType, profile.subscriptionId,
+            profile.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(profile) },
+            item.category.name, item.keeperId, item.reason
+        )).toString()
+    }
+
     fun analyze(
         allProfiles: List<ServerProfileEntity>,
         subscriptions: List<SubscriptionEntity>,
         activeNodeId: String? = null,
         currentNetworkFingerprint: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-        dismissedKeys: Set<String> = emptySet()
+        dismissedKeys: Set<String> = emptySet(),
+        selectedProfileId: String? = null
     ): SmartCleanupPlan {
         if (allProfiles.isEmpty()) return SmartCleanupPlan(groups = emptyList(), totalSuggested = 0)
 
         val existingSubIds = subscriptions.mapTo(HashSet()) { it.id }
-        val protectedId = activeNodeId?.takeIf { id -> allProfiles.any { it.id == id } }
         val claimed = HashSet<String>(allProfiles.size)
-        protectedId?.let { claimed += it }
+        claimed += setOfNotNull(activeNodeId, selectedProfileId)
 
         val suggestions = LinkedHashMap<SmartCleanupCategory, MutableList<SmartCleanupItem>>()
         for (category in CATEGORY_ORDER) suggestions[category] = mutableListOf()
 
         collectDuplicates(
             allProfiles = allProfiles,
-            activeNodeId = protectedId,
+            activeNodeId = activeNodeId,
+            selectedProfileId = selectedProfileId,
             claimed = claimed,
             out = suggestions.getValue(SmartCleanupCategory.DUPLICATES)
         )
@@ -115,11 +127,12 @@ object SmartCleanupAnalyzer {
     /**
      * Genuine duplicates are scoped: manual configurations only collide with other manual
      * configurations, and a subscription's nodes only collide inside that same subscription.
-     * The active node is never suggested; if it belongs to a duplicate set it becomes the keeper.
+     * The active and selected nodes are protected, and take priority as the keeper.
      */
     private fun collectDuplicates(
         allProfiles: List<ServerProfileEntity>,
-        activeNodeId: String? = null,
+        activeNodeId: String?,
+        selectedProfileId: String?,
         claimed: MutableSet<String>,
         out: MutableList<SmartCleanupItem>
     ) {
@@ -137,6 +150,7 @@ object SmartCleanupAnalyzer {
             for (group in byFingerprint.values) {
                 if (group.size <= 1) continue
                 val keeper = group.firstOrNull { it.id == activeNodeId }
+                    ?: group.firstOrNull { it.id == selectedProfileId }
                     ?: group.sortedWith(KEEPER_ORDER).first()
                 for (profile in group) {
                     if (profile.id == keeper.id) continue

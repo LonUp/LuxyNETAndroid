@@ -327,7 +327,10 @@ class LuxyVpnInstrumentationTest {
             name = "Broken Trash Node",
             healthStatus = HealthStatus.INVALID
         )
-        runBlocking(Dispatchers.IO) { app.repository.saveProfiles(listOf(invalid)) }
+        runBlocking(Dispatchers.IO) {
+            app.repository.saveProfiles(listOf(invalid))
+            app.repository.setActiveProfile(null)
+        }
 
         compose.onNodeWithText(str(R.string.sub_title)).performClick()
         compose.waitUntil(10_000) {

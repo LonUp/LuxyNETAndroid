@@ -126,11 +126,10 @@ data class DeletedProfileBackupEntity(
     val deletedAt: Long,
     val label: String,
     val profileId: String,
-    val payloadJson: String
-    ,
+    val payloadJson: String,
     val category: String = "",
     val reason: String = "",
-    val expiresAt: Long = 0L,
+    val expiresAt: Long,
     val sourceType: String = SourceType.MANUAL.name,
     val subscriptionId: String? = null
 )

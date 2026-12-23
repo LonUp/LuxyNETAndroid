@@ -111,14 +111,15 @@ class LuxyVpnViewModel internal constructor(
         allProfiles,
         subscriptions,
         telemetry.map { it.activeNode?.id }.distinctUntilChanged(),
-        settings.map { it.dismissedCleanupKeys }.distinctUntilChanged()
-    ) { all, subs, activeNodeId, dismissedKeys ->
+        settings.map { it.activeProfileId to it.dismissedCleanupKeys }.distinctUntilChanged()
+    ) { all, subs, activeNodeId, (selectedProfileId, dismissedKeys) ->
         SmartCleanupAnalyzer.analyze(
             allProfiles = all,
             subscriptions = subs,
             activeNodeId = activeNodeId,
             currentNetworkFingerprint = NetworkFingerprintProvider.current(app),
-            dismissedKeys = dismissedKeys
+            dismissedKeys = dismissedKeys,
+            selectedProfileId = selectedProfileId
         )
     }
         .flowOn(Dispatchers.Default)
@@ -604,11 +605,26 @@ class LuxyVpnViewModel internal constructor(
     fun moveCleanupItemsToTrash(items: List<SmartCleanupItem>) {
         if (items.isEmpty()) return
         viewModelScope.launch {
-            val activeNodeId = if (tunnelManager.isTunnelActiveOrConnecting()) telemetry.value.activeNode?.id else null
-            val batch = repository.moveProfilesToTrash(items, "Smart cleanup", activeNodeId) ?: return@launch
-            val notice = "Moved ${batch.count} configuration(s) to Trash"
-            _lastDeletedBatch.value = batch.copy(noticeMessage = notice)
-            showNotice(notice)
+            if (!operation.tryLock()) {
+                showNotice("Wait for the current operation to finish")
+                return@launch
+            }
+            try {
+                val batch = repository.moveProfilesToTrash(
+                    items, "Smart cleanup",
+                    activeNodeId = { telemetry.value.activeNode?.id },
+                    currentNetworkFingerprint = { NetworkFingerprintProvider.current(app) }
+                )
+                if (batch == null) {
+                    showNotice("Cleanup suggestions changed. Review them again")
+                    return@launch
+                }
+                val notice = "Moved ${batch.count} configuration(s) to Trash"
+                _lastDeletedBatch.value = batch.copy(noticeMessage = notice)
+                showNotice(notice)
+            } finally {
+                operation.unlock()
+            }
         }
     }
 

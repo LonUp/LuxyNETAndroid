@@ -96,7 +96,10 @@ class ViewModelIntegrationTest {
     fun smartCleanupPlanTracksProfilesAndNeverSuggestsActiveNode() = runBlocking {
         val active = profile("active", HealthStatus.INVALID)
         val cleanup = profile("cleanup", HealthStatus.INVALID)
-        withContext(Dispatchers.IO) { repository.saveProfiles(listOf(active, cleanup)) }
+        withContext(Dispatchers.IO) {
+            repository.saveProfiles(listOf(active, cleanup))
+            repository.setActiveProfile(null)
+        }
 
         val viewModel = LuxyVpnViewModel(app)
         awaitMainUntil {
@@ -116,7 +119,10 @@ class ViewModelIntegrationTest {
     @Test
     fun dismissCleanupSuggestionsUpdatesPlanAndPersistsInSettings() = runBlocking {
         val invalid = profile("keep-me", HealthStatus.INVALID)
-        withContext(Dispatchers.IO) { repository.saveProfiles(listOf(invalid)) }
+        withContext(Dispatchers.IO) {
+            repository.saveProfiles(listOf(invalid))
+            repository.setActiveProfile(null)
+        }
 
         val viewModel = LuxyVpnViewModel(app)
         val settingsJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
@@ -164,7 +170,10 @@ class ViewModelIntegrationTest {
     @Test
     fun cleanupTrashEntriesCanBeMovedRestoredAndPermanentlyDeleted() = runBlocking {
         val invalid = profile("trash-me", HealthStatus.INVALID)
-        withContext(Dispatchers.IO) { repository.saveProfiles(listOf(invalid)) }
+        withContext(Dispatchers.IO) {
+            repository.saveProfiles(listOf(invalid))
+            repository.setActiveProfile(null)
+        }
         val viewModel = LuxyVpnViewModel(app)
         awaitMainUntil { viewModel.smartCleanupPlan.value.totalSuggested == 1 }
 

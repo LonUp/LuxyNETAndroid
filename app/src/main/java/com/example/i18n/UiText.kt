@@ -55,6 +55,7 @@ object UiText {
         "No supported configurations in enabled sources" to "پیکربندی پشتیبانی‌شده‌ای در منابع فعال وجود ندارد",
         "Disconnect before deleting the active server" to "پیش از حذف سرور فعال، اتصال را قطع کنید",
         "No duplicate configurations found" to "پیکربندی تکراری یافت نشد",
+        "Cleanup suggestions changed. Review them again" to "پیشنهادهای پاک‌سازی تغییر کرده‌اند؛ دوباره آن‌ها را بررسی کنید",
         "No additional country metadata found" to "اطلاعات کشور بیشتری یافت نشد",
         "Health check cancelled" to "بررسی سلامت لغو شد",
         "Changes apply to the next connection" to "تغییرات در اتصال بعدی اعمال می‌شوند",

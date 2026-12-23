@@ -181,7 +181,7 @@ interface DeletedProfileBackupDao {
     @Query("DELETE FROM deleted_profile_backups WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
 
-    @Query("DELETE FROM deleted_profile_backups WHERE expiresAt > 0 AND expiresAt <= :nowMs")
+    @Query("DELETE FROM deleted_profile_backups WHERE expiresAt <= :nowMs")
     suspend fun deleteExpired(nowMs: Long): Int
 
     @Query("DELETE FROM deleted_profile_backups WHERE batchId NOT IN (:keepBatchIds)")

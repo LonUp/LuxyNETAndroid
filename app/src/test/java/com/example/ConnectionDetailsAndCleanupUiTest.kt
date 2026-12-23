@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -311,6 +312,39 @@ class ConnectionDetailsAndCleanupUiTest {
 
         assertEquals(2, moved?.size)
         assertEquals(setOf("d1", "d2"), moved?.map { it.profile.id }?.toSet())
+    }
+
+    @Test
+    fun smartCleanupClearsSelectionWhenTheReviewedEvidenceChanges() {
+        var moved: List<SmartCleanupItem>? = null
+        val original = cleanupPlan()
+        var plan by mutableStateOf(original)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            LuxyVpnTheme(MinimalTheme) {
+                SmartCleanupSheet(
+                    plan = plan, trashEntries = emptyList(), activeNodeId = null, language = "en", locale = Locale.US,
+                    onMoveToTrash = { moved = it }, onRestoreTrash = {}, onPermanentlyDeleteTrash = {}, onDismiss = {}
+                )
+            }
+        }
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("Preview").performClick()
+        compose.onNodeWithText("dup-node-a").performClick()
+        compose.onNodeWithText("Move to Trash (1)").assertIsDisplayed()
+
+        val group = original.groups.single()
+        val updated = group.items.first().copy(keeperId = "new-keeper", reason = "Duplicate of a different keeper")
+        compose.runOnIdle {
+            plan = original.copy(groups = listOf(group.copy(items = listOf(updated, group.items[1]))))
+        }
+        compose.onNodeWithText("Move to Trash (0)").assertIsNotEnabled()
+        assertNull(moved)
+
+        compose.onNodeWithText("dup-node-a").performClick()
+        compose.onNodeWithText("Move to Trash (1)").performClick()
+        assertEquals(listOf(updated), moved)
     }
 
     @Test

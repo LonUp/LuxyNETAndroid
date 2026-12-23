@@ -15,7 +15,6 @@ import com.example.data.model.HealthPolicy
 import com.example.data.model.HealthStatus
 import com.example.data.model.ServerProfileCodec
 import com.example.data.model.SmartCleanupCategory
-import com.example.data.model.SmartCleanupItem
 import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
@@ -479,16 +478,17 @@ class SmartCleanupAndTrashTest {
     fun moveProfilesToTrashStoresFullMetadataAndExcludesActiveNode() = runBlocking {
         val sub = SubscriptionEntity(id = "s1", name = "S1", url = "https://s1.example")
         database.subscriptionDao().upsert(sub)
-        val active = profile("active", name = "Active")
-        val subNode = profile("sub-node", name = "Sub Node", subId = "s1")
+        val active = profile("active", name = "Active", health = HealthStatus.INVALID)
+        val subNode = profile(
+            "sub-node", name = "Sub Node", subId = "s1",
+            consecutiveFailures = 3, errorCategory = ErrorCategory.AUTH_OR_PROTOCOL
+        )
         database.serverProfileDao().upsertAll(listOf(active, subNode))
+        val items = analyze(listOf(active, subNode), listOf(sub)).groups.flatMap { it.items }
+        assertEquals(setOf(active.id, subNode.id), items.map { it.profile.id }.toSet())
         repository.updateSettings { it.copy(activeProfileId = "active") }
 
-        val items = listOf(
-            SmartCleanupItem(active, SmartCleanupCategory.STALE_HEALTH, "stale"),
-            SmartCleanupItem(subNode, SmartCleanupCategory.REPEATED_FAILURES, "failed often")
-        )
-        val batch = repository.moveProfilesToTrash(items, "Smart cleanup", activeNodeId = "active")
+        val batch = repository.moveProfilesToTrash(items, "Smart cleanup", activeNodeId = { active.id })
 
         assertNotNull(batch)
         assertEquals(1, batch!!.count)
@@ -499,7 +499,7 @@ class SmartCleanupAndTrashTest {
         assertEquals(batch!!.batchId, row.batchId)
         assertEquals("sub-node", row.profileId)
         assertEquals(SmartCleanupCategory.REPEATED_FAILURES.name, row.category)
-        assertEquals("failed often", row.reason)
+        assertEquals("Failed 3 consecutive times (AUTH_OR_PROTOCOL)", row.reason)
         assertEquals("Smart cleanup", row.label)
         assertEquals(SourceType.SUBSCRIPTION.name, row.sourceType)
         assertEquals("s1", row.subscriptionId)
@@ -512,19 +512,53 @@ class SmartCleanupAndTrashTest {
     }
 
     @Test
-    fun movingTheSettingsActiveProfileClearsActiveProfileId() = runBlocking {
-        val p = profile("p1")
-        database.serverProfileDao().upsert(p)
-        repository.updateSettings { it.copy(activeProfileId = "p1") }
+    fun cleanupCommitKeepsNewlyProtectedAndChangedRows() = runBlocking {
+        val recovered = profile("recovered", consecutiveFailures = 3, errorCategory = ErrorCategory.AUTH_OR_PROTOCOL)
+        val active = profile("now-connecting", health = HealthStatus.INVALID)
+        val selected = profile("now-selected", health = HealthStatus.INVALID)
+        val replaced = profile("replaced", health = HealthStatus.INVALID)
+        val stillInvalid = profile("still-invalid", health = HealthStatus.INVALID)
+        val profiles = listOf(recovered, active, selected, replaced, stillInvalid)
+        val dao = database.serverProfileDao()
+        dao.upsertAll(profiles)
+        val reviewed = analyze(profiles).groups.flatMap { it.items }
+        assertEquals(5, reviewed.size)
 
-        val batch = repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(p, SmartCleanupCategory.DUPLICATES, "duplicate")),
-            "Smart cleanup"
+        val updatedHealth = System.currentTimeMillis()
+        repository.updateProfileHealth(
+            recovered.copy(
+                healthStatus = HealthStatus.WORKING.name,
+                lastSuccessAt = updatedHealth, lastAttemptAt = updatedHealth,
+                consecutiveFailures = 0, lastErrorCategory = ErrorCategory.NONE.name
+            )
         )
+        val newEndpoint = replaced.copy(address = "different.example.com")
+        dao.upsert(newEndpoint)
+        repository.setActiveProfile(selected.id)
 
+        val batch = repository.moveProfilesToTrash(reviewed, "Smart cleanup", activeNodeId = { active.id })
         assertEquals(1, batch!!.count)
-        assertNull(repository.getSettings().activeProfileId)
-        assertTrue(database.serverProfileDao().getAll().isEmpty())
+        assertEquals(stillInvalid.id, database.deletedProfileBackupDao().getAll().single().profileId)
+        val kept = dao.getAll().associateBy { it.id }
+        assertEquals(setOf(recovered.id, active.id, selected.id, replaced.id), kept.keys)
+        assertEquals(HealthStatus.WORKING.name, kept.getValue(recovered.id).healthStatus)
+        assertEquals(newEndpoint, kept.getValue(replaced.id))
+        assertEquals(selected.id, repository.getSettings().activeProfileId)
+    }
+
+    @Test
+    fun cleanupCommitRequiresTheReviewedDuplicateKeeperToStillExist() = runBlocking {
+        val keeper = profile("keeper", preferred = true)
+        val duplicate = keeper.copy(id = "duplicate", isPinned = false)
+        val dao = database.serverProfileDao()
+        dao.upsertAll(listOf(keeper, duplicate))
+        val reviewed = analyze(listOf(keeper, duplicate)).groups.single().items.single()
+        assertEquals(keeper.id, reviewed.keeperId)
+
+        dao.deleteById(keeper.id)
+        assertNull(repository.moveProfilesToTrash(listOf(reviewed), "Smart cleanup"))
+        assertEquals(duplicate, dao.getAll().single())
+        assertTrue(database.deletedProfileBackupDao().getAll().isEmpty())
     }
 
     @Test
@@ -532,10 +566,8 @@ class SmartCleanupAndTrashTest {
         val p = profile("p1", name = "Preferred Node", preferred = true, subId = "s1")
         database.serverProfileDao().upsert(p)
 
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(p, SmartCleanupCategory.ORPHANED, "missing subscription")),
-            "Smart cleanup"
-        )
+        val reviewed = analyze(listOf(p)).groups.single().items
+        repository.moveProfilesToTrash(reviewed, "Smart cleanup")
 
         val entry = repository.trashEntriesFlow.first().single()
         assertEquals("p1", entry.profileId)
@@ -543,7 +575,7 @@ class SmartCleanupAndTrashTest {
         assertEquals("p1", entry.profile?.id)
         assertTrue(entry.profile!!.isPinned)
         assertEquals(SmartCleanupCategory.ORPHANED.name, entry.category)
-        assertEquals("missing subscription", entry.reason)
+        assertEquals("Subscription s1 no longer exists", entry.reason)
         assertEquals("s1", entry.subscriptionId)
         assertEquals(SourceType.SUBSCRIPTION.name, entry.sourceType)
         assertTrue(entry.expiresAt > 0L)
@@ -558,10 +590,7 @@ class SmartCleanupAndTrashTest {
             latencyMs = 42, countryCode = "DE", confidence = CountryConfidence.VERIFIED
         )
         database.serverProfileDao().upsert(original)
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(original, SmartCleanupCategory.EXTENDED_DISABLED, "old")),
-            "Smart cleanup"
-        )
+        repository.deleteProfilesWithBackup(listOf(original.id), "Manual delete")
         val entry = database.deletedProfileBackupDao().getAll().single()
 
         val restored = repository.restoreTrashEntries(listOf(entry.id))
@@ -584,10 +613,7 @@ class SmartCleanupAndTrashTest {
     fun restoreSkipsDuplicateInsertionInTheSameScopeButClearsTheTrashRow() = runBlocking {
         val trashed = profile("p1", address = "shared.example.com")
         database.serverProfileDao().upsert(trashed)
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(trashed, SmartCleanupCategory.DUPLICATES, "duplicate")),
-            "Smart cleanup"
-        )
+        repository.deleteProfilesWithBackup(listOf(trashed.id), "Manual delete")
         val entry = database.deletedProfileBackupDao().getAll().single()
         val existingDuplicate = profile("p2", address = "shared.example.com")
         database.serverProfileDao().upsert(existingDuplicate)
@@ -603,10 +629,7 @@ class SmartCleanupAndTrashTest {
     fun restoreAllowsIdenticalFingerprintFromAnotherScope() = runBlocking {
         val trashed = profile("p1", subId = "s1", address = "shared.example.com")
         database.serverProfileDao().upsert(trashed)
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(trashed, SmartCleanupCategory.DUPLICATES, "duplicate")),
-            "Smart cleanup"
-        )
+        repository.deleteProfilesWithBackup(listOf(trashed.id), "Manual delete")
         val entry = database.deletedProfileBackupDao().getAll().single()
         database.serverProfileDao().upsert(profile("other-scope", subId = "s2", address = "shared.example.com"))
 
@@ -619,12 +642,9 @@ class SmartCleanupAndTrashTest {
 
     @Test
     fun permanentlyDeleteTrashEntriesRemovesRows() = runBlocking {
-        val p = profile("p1")
+        val p = profile("p1", health = HealthStatus.INVALID)
         database.serverProfileDao().upsert(p)
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(p, SmartCleanupCategory.INVALID, "bad")),
-            "Smart cleanup"
-        )
+        repository.moveProfilesToTrash(analyze(listOf(p)).groups.single().items, "Smart cleanup")
         val entry = database.deletedProfileBackupDao().getAll().single()
 
         assertEquals(1, repository.permanentlyDeleteTrashEntries(listOf(entry.id)))
@@ -655,6 +675,29 @@ class SmartCleanupAndTrashTest {
 
         assertEquals(1, repository.purgeExpiredTrash(now))
         assertEquals(listOf(retained.id), database.deletedProfileBackupDao().getAll().map { it.id })
+    }
+
+    @Test
+    fun expiredTrashCannotBeRestoredByBatchOrByIdBeforePurge() = runBlocking {
+        val expiredProfile = profile("expired")
+        val currentProfile = profile("current")
+        val deadline = System.currentTimeMillis()
+        val expired = DeletedProfileBackupEntity(
+            id = "expired-trash", batchId = "expired-batch", deletedAt = deadline - HealthPolicy.TRASH_RETENTION_MS,
+            label = "Expired", profileId = expiredProfile.id, payloadJson = ServerProfileCodec.encode(expiredProfile),
+            expiresAt = deadline
+        )
+        val current = expired.copy(
+            id = "current-trash", batchId = "current-batch", deletedAt = deadline,
+            profileId = currentProfile.id, payloadJson = ServerProfileCodec.encode(currentProfile),
+            expiresAt = deadline + HealthPolicy.TRASH_RETENTION_MS
+        )
+        database.deletedProfileBackupDao().insertAll(listOf(expired, current))
+
+        assertEquals(0, repository.restoreBackupBatch(expired.batchId))
+        assertEquals(1, repository.restoreTrashEntries(listOf(expired.id, current.id)))
+        assertEquals(currentProfile.id, repository.getAllProfiles().single().id)
+        assertEquals(listOf(expired.id), database.deletedProfileBackupDao().getAll().map { it.id })
     }
 
     @Test
@@ -706,10 +749,7 @@ class SmartCleanupAndTrashTest {
         assertEquals(1, database.subscriptionDao().getAll().single().nodeCount)
 
         val restored = repository.getAllProfiles().single()
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(restored, SmartCleanupCategory.STALE_HEALTH, "removed by user")),
-            "Trash subscription node"
-        )
+        repository.deleteProfilesWithBackup(listOf(restored.id), "Trash subscription node")
         val trashRow = database.deletedProfileBackupDao().getAll().single()
         assertEquals(0, database.subscriptionDao().getAll().single().nodeCount)
 
@@ -722,10 +762,7 @@ class SmartCleanupAndTrashTest {
         assertEquals(1, database.subscriptionDao().getAll().single().nodeCount)
 
         val restoredAgain = repository.getAllProfiles().single()
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(restoredAgain, SmartCleanupCategory.STALE_HEALTH, "permanently removed")),
-            "Trash subscription node"
-        )
+        repository.deleteProfilesWithBackup(listOf(restoredAgain.id), "Trash subscription node")
         val finalTrashRow = database.deletedProfileBackupDao().getAll().single()
         assertEquals(1, repository.permanentlyDeleteTrashEntries(listOf(finalTrashRow.id)))
         val nextRefresh = requireNotNull(repository.claimSubscriptionRefresh(sub.id))
@@ -740,10 +777,7 @@ class SmartCleanupAndTrashTest {
         database.subscriptionDao().upsert(sub.copy(nodeCount = 1))
         val original = profile("orphan-node", subId = sub.id)
         database.serverProfileDao().upsert(original)
-        repository.moveProfilesToTrash(
-            listOf(SmartCleanupItem(original, SmartCleanupCategory.ORPHANED, "parent removed")),
-            "Trash orphan"
-        )
+        repository.deleteProfilesWithBackup(listOf(original.id), "Trash orphan")
         val row = database.deletedProfileBackupDao().getAll().single()
         repository.deleteSubscriptionAndNodes(sub.id)
 
@@ -786,7 +820,8 @@ class SmartCleanupAndTrashTest {
             deletedAt = now,
             label = "Unreadable",
             profileId = "corrupt",
-            payloadJson = "not valid profile json"
+            payloadJson = "not valid profile json",
+            expiresAt = System.currentTimeMillis() + HealthPolicy.TRASH_RETENTION_MS
         )
         database.deletedProfileBackupDao().insertAll(listOf(corrupt))
         assertEquals(0, repository.restoreBackupBatch(corrupt.batchId))

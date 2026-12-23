@@ -8,6 +8,7 @@ import com.example.core.GeoRulesEngine
 import com.example.core.LuxyBackupManager
 import com.example.core.ProtocolGuardrails
 import com.example.core.ServerCountryResolver
+import com.example.core.SmartCleanupAnalyzer
 import com.example.core.SubscriptionRefreshScheduler
 import com.example.core.SubscriptionUrlPolicy
 import com.example.data.local.DeletedProfileBackupEntity
@@ -270,28 +271,43 @@ class LuxyVpnRepository(
         }
 
     /**
-     * Moves reviewed cleanup suggestions into Trash in a single transaction. The active
-     * connection is always excluded so a cleanup can never tear down the live tunnel.
+     * Rebuilds the review against current evidence in the same transaction that moves rows.
+     * A callback samples the live node after obtaining the write transaction.
      */
     suspend fun moveProfilesToTrash(
         items: List<SmartCleanupItem>,
         label: String,
-        activeNodeId: String? = null
+        activeNodeId: () -> String? = { null },
+        currentNetworkFingerprint: () -> String? = { null }
     ): DeletedBackupBatch? {
         if (items.isEmpty()) return null
         val requested = items.associateBy { it.profile.id }
-        if (requested.isEmpty()) return null
-        val now = System.currentTimeMillis()
-        val batchId = UUID.randomUUID().toString()
-        var createdBatch: DeletedBackupBatch? = null
-        var movedIds: Set<String> = emptySet()
-        val remaining = db.withTransaction {
-            val targets = db.serverProfileDao().getAll()
-                .filter { it.id in requested && it.id != activeNodeId }
-            if (targets.isEmpty()) return@withTransaction db.serverProfileDao().getAll()
-            movedIds = targets.mapTo(HashSet()) { it.id }
-            val rows = targets.map { profile ->
-                val item = requested.getValue(profile.id)
+        return db.withTransaction {
+            val profileDao = db.serverProfileDao()
+            val all = profileDao.getAll()
+            val subscriptions = db.subscriptionDao().getAll()
+            val settings = getSettings()
+            val active = activeNodeId()
+            val now = System.currentTimeMillis()
+            val plan = SmartCleanupAnalyzer.analyze(
+                allProfiles = all,
+                subscriptions = subscriptions,
+                activeNodeId = active,
+                currentNetworkFingerprint = currentNetworkFingerprint(),
+                nowMs = now,
+                dismissedKeys = settings.dismissedCleanupKeys,
+                selectedProfileId = settings.activeProfileId
+            )
+            val targets = plan.groups.flatMap { it.items }.filter { current ->
+                val reviewed = requested[current.profile.id] ?: return@filter false
+                SmartCleanupAnalyzer.reviewKey(current) == SmartCleanupAnalyzer.reviewKey(reviewed) &&
+                    ConfigFingerprint.compute(current.profile) == ConfigFingerprint.compute(reviewed.profile)
+            }
+            if (targets.isEmpty()) return@withTransaction null
+
+            val batchId = UUID.randomUUID().toString()
+            val rows = targets.map { item ->
+                val profile = item.profile
                 DeletedProfileBackupEntity(
                     batchId = batchId,
                     deletedAt = now,
@@ -305,37 +321,34 @@ class LuxyVpnRepository(
                     subscriptionId = profile.subscriptionId
                 )
             }
+            val latestSettings = getSettings()
+            if (latestSettings.activeProfileId != settings.activeProfileId ||
+                latestSettings.dismissedCleanupKeys != settings.dismissedCleanupKeys ||
+                activeNodeId() != active
+            ) return@withTransaction null
+
             rows.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
                 db.deletedProfileBackupDao().insertAll(chunk)
             }
-            targets.map { it.id }.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
-                db.serverProfileDao().deleteByIds(chunk)
+            rows.map { it.profileId }.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
+                profileDao.deleteByIds(chunk)
             }
-            val affectedSubscriptionIds = targets.asSequence()
+            val affectedSubscriptionIds = rows.asSequence()
                 .filter { SourceType.parse(it.sourceType) == SourceType.SUBSCRIPTION }
                 .mapNotNull { it.subscriptionId }
                 .toSet()
             syncSubscriptionNodeCounts(affectedSubscriptionIds)
-            createdBatch = DeletedBackupBatch(
+            DeletedBackupBatch(
                 batchId = batchId,
                 deletedAt = now,
                 label = label,
                 count = rows.size
             )
-            db.serverProfileDao().getAll()
         }
-        if (movedIds.isNotEmpty()) {
-            val settings = getSettings()
-            val activeId = settings.activeProfileId
-            if (activeId != null && activeId in movedIds) {
-                updateSettings { it.copy(activeProfileId = remaining.firstOrNull()?.id) }
-            }
-        }
-        return createdBatch
     }
 
     /**
-     * Restores Trash rows preserving their original IDs, source ownership, and preferences.
+     * Restores unexpired Trash rows preserving their original IDs, source ownership, and preferences.
      * A configuration whose fingerprint already exists in the same manual/subscription scope is
      * not inserted twice; its Trash row is still cleared.
      */
@@ -797,7 +810,9 @@ class LuxyVpnRepository(
 
     private suspend fun restoreTrashRows(rows: List<DeletedProfileBackupEntity>): Int {
         if (rows.isEmpty()) return 0
+        val now = System.currentTimeMillis()
         val decodedRows = rows.mapNotNull { row ->
+            if (row.expiresAt <= now) return@mapNotNull null
             ServerProfileCodec.decode(row.payloadJson)?.let { row to it }
         }
         if (decodedRows.isEmpty()) return 0
