@@ -8,17 +8,16 @@
 
 ## Context
 
-`LuxyVpnDatabase` (Room, schema v9) persists everything the app knows about a user's
-connectivity: subscription URLs (which embed private panel tokens), server profiles
+`LuxyVpnDatabase` (Room, schema v12) persists the app's local connection library and observations:
+subscription URLs (which can embed private panel tokens), server profiles
 (addresses, UUIDs/pswd), node enable/pin preferences, per-node country/exit-IP
-attribution, stability events and the deleted-profile Trash backup rows. On a rooted
-or temporarily accessible device, `databases/luxyvpn` is currently plaintext SQLite.
+attribution, redacted stability events and the deleted-profile Trash backup rows.
+`databases/luxyvpn.db` is plaintext SQLite in Android app-private storage.
 
 Adjacent secrets already have homes outside Room: the core's `xray.xudp.basekey`
-lives in DataStore (`SettingsDataStore`), export backups are AES-GCM encrypted with a
-user passphrase (`LuxyBackupManager`, PBKDF2-HmacSHA256), and keystore passwords
-have been removed from the build (commit `6457434`). The remaining plaintext store
-is Room.
+lives in the app-private `luxy_core_env` SharedPreferences, separate from DataStore.
+Backup v2 exports are AES-GCM encrypted with a user passphrase (`LuxyBackupManager`,
+PBKDF2-HmacSHA256). Release-signing credentials come from local configuration.
 
 ## Options considered
 

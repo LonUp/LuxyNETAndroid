@@ -49,13 +49,13 @@ overriding `gradle.properties`, so a committed value can never re-enable host ca
 this box has 4 cores / 8 GB RAM, and unlimited parallelism caused the long suite runtimes
 and the 2026-11-25 idling flake.
 
-## Pre-release data
+## Local data and upgrades
 
-The current Room schema (v10) is the baseline. Builds with older database schemas
-require fresh app storage; an incompatible database is not erased automatically.
-The historical schema migrations, startup profile backfill and v5/v6/v8 upgrade
-fixtures have been retired. Current imports populate profile identity and metadata
-before saving, and startup only applies Trash retention.
+4.0.0 uses Room v12 and encrypted backup v2. It rejects older schemas without
+deleting the database. For users on v3.8.3, preserve original configuration links
+and subscription URLs before a clean install; the old app's v1 encrypted backup
+is not a restore source for 4.0.0. A same-signature update from a v12 build should
+preserve the existing library.
 
 ## After the gate
 

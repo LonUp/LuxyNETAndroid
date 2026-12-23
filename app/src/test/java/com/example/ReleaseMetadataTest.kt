@@ -20,14 +20,14 @@ class ReleaseMetadataTest {
     }
 
     @Test
-    fun versionCodeMatchesTheNameAndBeatsTheLegacyBuild() {
+    fun versionCodeMatchesTheNameAndExceedsTheLastPublishedBuild() {
         val (major, minor, patch) = BuildConfig.VERSION_NAME
             .split('.')
             .map { it.toIntOrNull() ?: -1 }
         assertTrue("versionName parts must parse, was '${BuildConfig.VERSION_NAME}'", minor >= 0 && patch >= 0)
         assertEquals(major * 10_000 + minor * 100 + patch, BuildConfig.VERSION_CODE)
-        // The pre-P3 build shipped versionCode = 1 with versionName "3.0"; a store rejects reuse.
-        assertTrue("versionCode must exceed the legacy build", BuildConfig.VERSION_CODE > 1)
+        // v3.8.3 was published with code 30803. Keep this check valid for future version overrides.
+        assertTrue("versionCode must exceed v3.8.3 (30803)", BuildConfig.VERSION_CODE > 30_803)
         assertTrue(
             "major*10_000 scheme requires a band of at least 100 per minor",
             minor in 0..99 && patch in 0..99
