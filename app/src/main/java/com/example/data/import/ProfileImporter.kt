@@ -33,7 +33,30 @@ class ProfileImporter internal constructor(
     suspend fun importText(rawInput: String, groupName: String = "Imported"): ImportSummary = withContext(Dispatchers.IO) {
         val jobContext = currentCoroutineContext()
         val results = LinkImporter.handleMany(rawInput, groupName, jobContext::ensureActive)
-        if (results.isEmpty()) return@withContext ImportSummary(failures = listOf("Nothing to import"))
+        importEntries(results) { entry ->
+            val url = SubscriptionUrlPolicy.normalizeInput(entry.url)
+            val existing = repository.findSubscriptionIdByUrl(url)
+            if (existing != null) refreshSubscription(existing, groupName = groupName)
+            else addSubscription(url, entry.name, groupName, SubscriptionRefreshSchedule.DEFAULT)
+        }
+    }
+
+    internal suspend fun importQr(
+        prepared: PreparedQrImport,
+        names: List<String>,
+        schedule: SubscriptionRefreshSchedule
+    ): ImportSummary = withContext(Dispatchers.IO) {
+        var index = 0
+        importEntries(prepared.entries) { entry ->
+            importSubscriptionUrl(entry.url, names.getOrNull(index++).orEmpty(), schedule = schedule)
+        }
+    }
+
+    private suspend fun importEntries(
+        results: List<LinkImporter.Result>,
+        importProvider: suspend (LinkImporter.Result.Subscription) -> ImportSummary
+    ): ImportSummary {
+        if (results.isEmpty()) return ImportSummary(failures = listOf("Nothing to import"))
         var profiles = 0
         var duplicates = 0
         var invalid = 0
@@ -65,11 +88,7 @@ class ProfileImporter internal constructor(
                     }
                     is LinkImporter.Result.Subscription -> {
                         // Process one feed at a time; the parser has already bounded the total.
-                        val url = SubscriptionUrlPolicy.normalizeInput(result.url)
-                        val existing = repository.findSubscriptionIdByUrl(url)
-                        val summary = if (existing != null) {
-                            refreshSubscription(existing, groupName = groupName)
-                        } else addSubscription(url, result.name, groupName, SubscriptionRefreshSchedule.DEFAULT)
+                        val summary = importProvider(result)
                         failures += summary.failures
                         subscriptionFailure = subscriptionFailure ?: summary.subscriptionFailure
                         notes += summary.notes
@@ -96,7 +115,7 @@ class ProfileImporter internal constructor(
             duplicates += manualResult.duplicates
             invalid += manualResult.invalid
         }
-        ImportSummary(
+        return ImportSummary(
             profiles = profiles,
             duplicates = duplicates,
             invalid = invalid,

@@ -86,7 +86,8 @@ class TunnelManager internal constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tunnelMutex = Mutex()
     private val connectionAdmission = Any()
-    private var restoringBackup = false
+    private enum class OfflineLibraryOperation { RESTORE, QR_IMPORT }
+    private var offlineLibraryOperation: OfflineLibraryOperation? = null
     private val connectionRequests = AtomicLong(0L)
     private val attempts = AtomicLong(0L)
     @Volatile private var attemptOwner: AttemptOwner? = null
@@ -167,12 +168,16 @@ class TunnelManager internal constructor(
     internal fun currentAttemptId(): Long = attempts.get()
     internal fun currentRequestId(): Long = connectionRequests.get()
 
-    internal suspend fun subscriptionEndpoint(): VerificationEndpoint? = tunnelMutex.withLock {
-        val current = _telemetry.value
-        val attempt = establishedTunnel?.attempt ?: return@withLock null
-        if (current.connectionState == ConnectionState.CONNECTED && current.socksReachable && isCurrentAttempt(attempt)) {
-            core.endpoint(attempt)
-        } else null
+    internal suspend fun subscriptionEndpoint(): VerificationEndpoint? {
+        // A confirmed QR import holds the idle admission guard and can only fetch directly.
+        if (synchronized(connectionAdmission) { offlineLibraryOperation == OfflineLibraryOperation.QR_IMPORT }) return null
+        return tunnelMutex.withLock {
+            val current = _telemetry.value
+            val attempt = establishedTunnel?.attempt ?: return@withLock null
+            if (current.connectionState == ConnectionState.CONNECTED && current.socksReachable && isCurrentAttempt(attempt)) {
+                core.endpoint(attempt)
+            } else null
+        }
     }
 
     internal suspend fun changeTarget(
@@ -254,17 +259,26 @@ class TunnelManager internal constructor(
             s == ConnectionState.DISCONNECTING
     }
 
-    internal suspend fun <T> whileDisconnectedForRestore(restore: suspend () -> Result<T>): Result<T> {
-        if (isTunnelActiveOrConnecting()) return Result.failure(IllegalStateException(RESTORE_CONNECTED))
+    internal suspend fun <T> whileDisconnectedForRestore(restore: suspend () -> Result<T>): Result<T> =
+        whileTunnelIdle(OfflineLibraryOperation.RESTORE, restore) ?: Result.failure(IllegalStateException(RESTORE_CONNECTED))
+
+    internal suspend fun <T : Any> whileDisconnectedForQrImport(importQr: suspend () -> T): T? =
+        whileTunnelIdle(OfflineLibraryOperation.QR_IMPORT, importQr)
+
+    private suspend fun <T : Any> whileTunnelIdle(
+        kind: OfflineLibraryOperation,
+        operation: suspend () -> T
+    ): T? {
+        if (isTunnelActiveOrConnecting()) return null
         return tunnelMutex.withLock {
             synchronized(connectionAdmission) {
-                if (isTunnelActiveOrConnecting()) return@withLock Result.failure(IllegalStateException(RESTORE_CONNECTED))
-                restoringBackup = true
+                if (isTunnelActiveOrConnecting()) return@withLock null
+                offlineLibraryOperation = kind
             }
             try {
-                restore()
+                operation()
             } finally {
-                synchronized(connectionAdmission) { restoringBackup = false }
+                synchronized(connectionAdmission) { offlineLibraryOperation = null }
             }
         }
     }
@@ -274,7 +288,7 @@ class TunnelManager internal constructor(
         profiles: List<ServerProfileEntity>,
         target: ConnectionTarget = ConnectionTarget.Automatic
     ): Boolean = synchronized(connectionAdmission) {
-        if (restoringBackup) return@synchronized false
+        if (offlineLibraryOperation != null) return@synchronized false
         val eligible = profiles.asSequence()
             .filter { ClientPolicy.isSupported(it) && it.isEnabled &&
                 (target !is ConnectionTarget.Exact || it.id == target.profileId) }

@@ -88,6 +88,7 @@ class SubscriptionsPageTest {
     private var home = false
     private var clipboardClicked = false
     private var fileClicked = false
+    private var qrClicked = false
     private var addedUrl: Pair<String, String>? = null
     private var addedSchedule: SubscriptionRefreshSchedule? = null
     private var exportedPassphrase: String? = null
@@ -157,6 +158,7 @@ class SubscriptionsPageTest {
                         onToggleManualSource = onToggleManualSource,
                         onImportClipboard = { clipboardClicked = true },
                         onImportFile = { fileClicked = true },
+                        onScanQr = { qrClicked = true },
                         onAddSubscriptionUrl = { url, name, schedule ->
                             addedUrl = url to name
                             addedSchedule = schedule
@@ -191,6 +193,14 @@ class SubscriptionsPageTest {
         compose.onNodeWithText("Geneva").assertIsNotEnabled()
         compose.onNodeWithText("Zurich").performClick()
         assertEquals(selected.id, target)
+    }
+
+    @Test
+    fun addConfigurationOpensTheQrScannerAction() {
+        render()
+        compose.onNodeWithContentDescription("Add configuration").performClick()
+        compose.onNodeWithText("Scan QR code").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertTrue(qrClicked) }
     }
 
     private fun manualProfile(id: String, name: String) = ServerProfileEntity(

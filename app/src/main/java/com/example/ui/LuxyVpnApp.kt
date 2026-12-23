@@ -135,7 +135,19 @@ fun LuxyVpnApp(
     val language = locale.language
     val emptyClipboard = stringResource(R.string.minimal_empty_clipboard)
     var showSubscriptions by rememberSaveable { mutableStateOf(false) }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    val canManageSubscriptions = (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) &&
+        !selecting && !permissionPending
     BackHandler(enabled = showSubscriptions) { showSubscriptions = false }
+    if (showQrScanner) {
+        QrScannerOverlay(
+            enabled = canManageSubscriptions,
+            onClose = { showQrScanner = false },
+            onDecoded = viewModel::inspectQrImport,
+            onConfirm = { consent, names, schedule -> viewModel.confirmQrImport(consent, names, schedule) }
+        )
+        return
+    }
     LaunchedEffect(notice, language) {
         val message = notice ?: return@LaunchedEffect
         snackbar.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
@@ -177,8 +189,7 @@ fun LuxyVpnApp(
             SourceType.parse(activeNode?.sourceType) == SourceType.MANUAL
         SubscriptionsPage(
             subscriptions = subscriptions,
-            managementEnabled = state in setOf(ConnectionState.DISCONNECTED, ConnectionState.ERROR) &&
-                !selecting && !permissionPending,
+            managementEnabled = canManageSubscriptions,
             busy = importing,
             snackbar = snackbar,
             onHome = { showSubscriptions = false },
@@ -192,6 +203,7 @@ fun LuxyVpnApp(
                 else viewModel.importText(text)
             },
             onImportFile = onImportFile,
+            onScanQr = { showQrScanner = true },
             onAddSubscriptionUrl = { url, name, schedule ->
                 viewModel.importSubscriptionUrlAsync(url, name, schedule = schedule)
             },

@@ -7,6 +7,8 @@ import com.example.core.ImportInput
 import com.example.core.SubscriptionInputException
 import com.example.core.SubscriptionInputFailure
 import com.example.core.SubscriptionRefreshSchedule
+import com.example.data.import.QrImportResult
+import com.example.data.import.QrProviderConsent
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
 import com.example.data.model.HealthStatus
@@ -128,6 +130,90 @@ class ViewModelIntegrationTest {
             assertNull(refreshed.uploadBytes)
             assertNull(refreshed.downloadBytes)
             assertEquals(0, refreshed.autoUpdateHours)
+        }
+    }
+
+    @Test
+    fun mixedQrRequiresConsentAndOnlySavesFeedsWithAcceptedNodes() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val vm = LuxyVpnViewModel(app)
+            val first = server.url("/private-path?token=first").toString()
+            val second = server.url("/other-feed?token=second").toString()
+            val payload = "$first\n$first#duplicate\n$second\nsocks://direct.example.test:1080"
+            val draft = vm.inspectQrImport(payload) as QrProviderConsent
+            assertEquals(List(2) { server.url("/").host }, draft.hosts)
+            assertEquals(1, draft.directServerCount)
+            assertEquals(0, server.requestCount)
+            assertTrue(repository.getAllSubscriptions().isEmpty())
+            assertTrue(repository.getAllProfiles().isEmpty())
+
+            draft.cancel()
+            assertNull(vm.confirmQrImport(draft, listOf("Cancelled"), SubscriptionRefreshSchedule.HOURLY))
+            assertEquals(0, server.requestCount)
+            assertTrue(repository.getAllSubscriptions().isEmpty())
+            assertTrue(repository.getAllProfiles().isEmpty())
+
+            val accepted = vm.inspectQrImport(payload) as QrProviderConsent
+            assertEquals(0, server.requestCount)
+            server.enqueue(MockResponse().setBody("socks://from-feed.example.test:1080"))
+            server.enqueue(MockResponse().setBody("no usable servers"))
+            val summary = checkNotNull(vm.confirmQrImport(
+                accepted, listOf("Work", "Invalid"), SubscriptionRefreshSchedule.EVERY_6_HOURS
+            ))
+            assertEquals(1, summary.subscriptions)
+            assertEquals(2, summary.profiles)
+            assertEquals(1, summary.failures.size)
+            val stored = repository.getAllSubscriptions().single()
+            assertEquals(first, stored.url)
+            assertEquals("Work", stored.name)
+            assertEquals(6, stored.autoUpdateHours)
+            assertEquals(setOf("direct.example.test", "from-feed.example.test"), repository.getAllProfiles().map { it.address }.toSet())
+            assertEquals(2, server.requestCount)
+            assertNull(vm.confirmQrImport(accepted, emptyList(), SubscriptionRefreshSchedule.DEFAULT))
+            val duplicate = vm.inspectQrImport(first) as QrProviderConsent
+            val duplicateResult = vm.confirmQrImport(duplicate, listOf("Different name"), SubscriptionRefreshSchedule.DEFAULT)
+            assertEquals(SubscriptionInputFailure.DUPLICATE_URL, duplicateResult?.subscriptionFailure)
+            assertEquals(stored, repository.getAllSubscriptions().single())
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun qrImportSharesDirectDeduplicationAndRejectsCleartextBeforeAnyWrites() = runBlocking {
+        val vm = LuxyVpnViewModel(app)
+        val direct = "socks://fixture.example.test:1080"
+        assertEquals(
+            QrImportResult.Rejected(SubscriptionInputFailure.HTTPS_REQUIRED.message),
+            vm.inspectQrImport("$direct\nhttp://public.example.test/private?token=one")
+        )
+        assertTrue(repository.getAllProfiles().isEmpty())
+        val first = vm.inspectQrImport(direct) as QrImportResult.Finished
+        assertEquals(1, first.summary.profiles)
+        val fromText = vm.importDeepLinksAsync(direct)
+        val fromQr = vm.inspectQrImport(direct) as QrImportResult.Finished
+        assertEquals(1, fromQr.summary.duplicates)
+        assertEquals(fromText, fromQr.summary)
+        assertEquals(1, repository.getAllProfiles().size)
+        assertTrue(repository.getAllSubscriptions().isEmpty())
+    }
+
+    @Test
+    fun qrProviderConfirmationRechecksDisconnectedOnlyAdmission() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val vm = LuxyVpnViewModel(app)
+            val url = server.url("/private").toString()
+            val draft = vm.inspectQrImport(url) as QrProviderConsent
+            val node = profile("connecting")
+            repository.saveProfile(node)
+            assertTrue(app.tunnelManager.connectCandidates(listOf(node)))
+            val blocked = checkNotNull(vm.confirmQrImport(draft, emptyList(), SubscriptionRefreshSchedule.DEFAULT))
+            assertEquals(listOf("Disconnect before importing"), blocked.failures)
+            assertEquals(QrImportResult.Rejected("Disconnect before importing"), vm.inspectQrImport(url))
+            assertEquals(0, server.requestCount)
+            assertTrue(repository.getAllSubscriptions().isEmpty())
+            assertEquals(listOf(node.id), repository.getAllProfiles().map { it.id })
         }
     }
 

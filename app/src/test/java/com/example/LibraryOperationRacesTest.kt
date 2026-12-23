@@ -275,6 +275,36 @@ class LibraryOperationRacesTest {
     }
 
     @Test
+    fun alwaysOnWaitsForAdmittedQrImportWhileItsProviderCanFetchDirectly() = runBlocking {
+        database().build().useDatabase { db ->
+            val repository = LuxyVpnRepository(db, SettingsDataStore(PreferencesFixture()))
+            val manager = TunnelManager(context, repository)
+            val admitted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val importing = async {
+                manager.whileDisconnectedForQrImport {
+                    assertNull(manager.subscriptionEndpoint())
+                    admitted.complete(Unit)
+                    release.await()
+                    "Imported"
+                }
+            }
+            withTimeout(5_000) { admitted.await() }
+            val automatic = async(start = CoroutineStart.UNDISPATCHED) { manager.startAlwaysOnIfIdle() }
+            try {
+                assertFalse(automatic.isCompleted)
+                assertFalse(manager.connectCandidates(listOf(profile("manual"))))
+                assertEquals(ConnectionState.DISCONNECTED, manager.telemetry.value.connectionState)
+            } finally {
+                release.complete(Unit)
+            }
+            assertEquals("Imported", importing.await())
+            automatic.await()
+            assertEquals("No supported server is available", manager.telemetry.value.lastError)
+        }
+    }
+
+    @Test
     fun unreadableSettingsNeverLetAlwaysOnChooseAutomatic() = runBlocking {
         database().build().useDatabase { db ->
             val prefs = PreferencesFixture()

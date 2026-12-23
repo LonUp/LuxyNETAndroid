@@ -20,6 +20,7 @@ import com.example.core.ImportTooLargeException
 import com.example.core.NetworkFingerprintProvider
 import com.example.core.ProbeBatchPolicy
 import com.example.core.ProfileHealthObservation
+import com.example.core.QrPayloadRejected
 import com.example.core.ServerCountryResolver
 import com.example.core.SubscriptionInputException
 import com.example.core.SubscriptionRefreshSchedule
@@ -28,6 +29,9 @@ import com.example.core.ServerProbe
 import com.example.core.SmartCleanupAnalyzer
 import com.example.core.userInfo
 import com.example.data.import.ImportSummary
+import com.example.data.import.PreparedQrImport
+import com.example.data.import.QrImportResult
+import com.example.data.import.QrProviderConsent
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsUnavailableException
 import com.example.data.local.SubscriptionEntity
@@ -779,6 +783,43 @@ class LuxyVpnViewModel internal constructor(
     suspend fun importDeepLinksAsync(rawInput: String, groupName: String = "Imported"): ImportSummary =
         importInput { importer.importText(rawInput, groupName) }
 
+    internal suspend fun inspectQrImport(payload: String): QrImportResult {
+        if (tunnelManager.isTunnelActiveOrConnecting()) return QrImportResult.Rejected(IMPORT_CONNECTED)
+        val prepared = try {
+            withContext(Dispatchers.Default) {
+                val context = currentCoroutineContext()
+                PreparedQrImport.inspect(payload, context::ensureActive)
+            }
+        } catch (rejected: QrPayloadRejected) {
+            return QrImportResult.Rejected(rejected.reason)
+        } catch (invalid: SubscriptionInputException) {
+            return QrImportResult.Rejected(invalid.reason.message)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return QrImportResult.Rejected("Could not read the QR configuration")
+        }
+        if (tunnelManager.isTunnelActiveOrConnecting()) return QrImportResult.Rejected(IMPORT_CONNECTED)
+        return if (prepared.hosts.isEmpty()) {
+            QrImportResult.Finished(importPreparedQr(prepared, emptyList(), SubscriptionRefreshSchedule.DEFAULT))
+        } else QrProviderConsent(prepared)
+    }
+
+    internal suspend fun confirmQrImport(
+        consent: QrProviderConsent,
+        names: List<String>,
+        schedule: SubscriptionRefreshSchedule
+    ): ImportSummary? = consent.take()?.let { importPreparedQr(it, names, schedule) }
+
+    private suspend fun importPreparedQr(
+        prepared: PreparedQrImport,
+        names: List<String>,
+        schedule: SubscriptionRefreshSchedule
+    ): ImportSummary = importInput {
+        tunnelManager.whileDisconnectedForQrImport { importer.importQr(prepared, names, schedule) }
+            ?: ImportSummary(failures = listOf(IMPORT_CONNECTED))
+    }
+
     suspend fun importDeepLinkUriAsync(uri: Uri): ImportSummary = importInput {
         if (uri.scheme.equals("content", true)) {
             val text = withContext(Dispatchers.IO) {
@@ -862,7 +903,7 @@ class LuxyVpnViewModel internal constructor(
         }
         try {
             if (telemetry.value.connectionState !in setOf(ConnectionState.DISCONNECTED, ConnectionState.ERROR)) {
-                return ImportSummary(failures = listOf("Disconnect before importing"))
+                return ImportSummary(failures = listOf(IMPORT_CONNECTED))
                     .also { showNotice(it.failures.single()) }
             }
             _isImporting.value = true
@@ -922,5 +963,6 @@ class LuxyVpnViewModel internal constructor(
         const val MANUAL_SOURCE_ID = "manual"
         private const val TRASH_PURGE_INTERVAL_MS = 60L * 60L * 1000L
         private const val RESTORE_BUSY = "Wait for the current operation to finish"
+        private const val IMPORT_CONNECTED = "Disconnect before importing"
     }
 }

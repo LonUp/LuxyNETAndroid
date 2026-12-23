@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
@@ -146,6 +147,7 @@ fun SubscriptionsPage(
     standaloneServerCount: Int = 0,
     onImportClipboard: () -> Unit = {},
     onImportFile: () -> Unit = {},
+    onScanQr: () -> Unit = {},
     onAddSubscriptionUrl: suspend (String, String, SubscriptionRefreshSchedule) -> ImportSummary =
         { _, _, _ -> ImportSummary() },
     manualConfigsEnabled: Boolean = true,
@@ -613,6 +615,10 @@ fun SubscriptionsPage(
             onImportFile = {
                 showAddSheet = false
                 if (enabled) onImportFile()
+            },
+            onScanQr = {
+                showAddSheet = false
+                if (enabled) onScanQr()
             },
             onAddSubscriptionUrl = {
                 showAddSheet = false
@@ -1618,6 +1624,7 @@ private fun AddConfigurationSheet(
     onDismiss: () -> Unit,
     onImportClipboard: () -> Unit,
     onImportFile: () -> Unit,
+    onScanQr: () -> Unit,
     onAddSubscriptionUrl: () -> Unit
 ) {
     val colors = LocalLuxyColors.current
@@ -1659,6 +1666,13 @@ private fun AddConfigurationSheet(
                 description = stringResource(R.string.sub_add_file_desc),
                 enabled = enabled,
                 onClick = onImportFile
+            )
+            AddConfigurationOptionRow(
+                icon = Icons.Outlined.QrCodeScanner,
+                title = stringResource(R.string.qr_scan_title),
+                description = stringResource(R.string.qr_scan_description),
+                enabled = enabled,
+                onClick = onScanQr
             )
             AddConfigurationOptionRow(
                 icon = Icons.Rounded.Link,
@@ -2138,7 +2152,7 @@ private fun refreshScheduleLabel(hours: Int): String = when (hours) {
 }
 
 @Composable
-private fun RefreshSchedulePicker(
+internal fun RefreshSchedulePicker(
     schedule: SubscriptionRefreshSchedule,
     enabled: Boolean,
     onChange: (SubscriptionRefreshSchedule) -> Unit
