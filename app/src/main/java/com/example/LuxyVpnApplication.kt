@@ -25,10 +25,11 @@ class LuxyVpnApplication : Application() {
     val countryDetector: CountryDetector by lazy {
         CountryDetector(geoIpLookup = { addr -> GeoIpDatabase.getInstance(this)?.lookupCountry(addr) })
     }
-    val serverProbe: ServerProbe by lazy {
+    internal val serverProbe: ServerProbe by lazy {
         XrayServerProbe(
             context = this,
-            isVpnActive = { tunnelManager.isTunnelActiveOrConnecting() }
+            isVpnActive = { tunnelManager.isTunnelActiveOrConnecting() },
+            observe = tunnelManager::observeHealth
         )
     }
 

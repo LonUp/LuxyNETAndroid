@@ -525,13 +525,10 @@ class SmartCleanupAndTrashTest {
         assertEquals(5, reviewed.size)
 
         val updatedHealth = System.currentTimeMillis()
-        repository.updateProfileHealth(
-            recovered.copy(
-                healthStatus = HealthStatus.WORKING.name,
-                lastSuccessAt = updatedHealth, lastAttemptAt = updatedHealth,
-                consecutiveFailures = 0, lastErrorCategory = ErrorCategory.NONE.name
-            )
-        )
+        repository.recordProfileObservations(listOf(com.example.core.ProfileHealthObservation(
+            recovered, com.example.core.HealthObservationTime(1L, "wifi:test", 1L, updatedHealth),
+            com.example.core.ProbeOutcome(success = true), com.example.data.model.MeasurementType.PROXY_HTTP_204
+        ))) { 1L }
         val newEndpoint = replaced.copy(address = "different.example.com")
         dao.upsert(newEndpoint)
         repository.setActiveProfile(selected.id)

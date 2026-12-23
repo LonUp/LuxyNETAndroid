@@ -8,11 +8,49 @@ import com.example.data.model.HealthPolicy
 import com.example.data.model.HealthStatus
 import com.example.data.model.MeasurementType
 
+/** In-flight observations only: generations and monotonic times don't survive a process restart. */
+internal data class HealthObservationTime(
+    val networkGeneration: Long,
+    val networkFingerprint: String,
+    val observedAtNanos: Long,
+    val wallTimeMs: Long
+) : Comparable<HealthObservationTime> {
+    override fun compareTo(other: HealthObservationTime): Int =
+        compareValuesBy(this, other, HealthObservationTime::networkGeneration, HealthObservationTime::observedAtNanos)
+}
+
+internal data class ProfileHealthObservation(
+    val profile: ServerProfileEntity,
+    val time: HealthObservationTime,
+    val outcome: ProbeOutcome,
+    val measurementType: MeasurementType
+)
+
 /**
  * Pure state transitions for configuration health tracking, error categorization,
  * cooldown/backoff, and invalidation on config edits. Never deletes failed configs.
  */
 object ConfigurationHealthTracker {
+    internal fun applyObservation(current: ServerProfileEntity, observation: ProfileHealthObservation): ServerProfileEntity {
+        val (profile, time, outcome, measurementType) = observation
+        val result = if (outcome.success) {
+            recordSuccess(
+                current, outcome.latencyMs, time.networkFingerprint, outcome.exitIp,
+                outcome.verifiedCountryCode, time.wallTimeMs, measurementType
+            )
+        } else {
+            recordFailure(current, outcome.errorCategory, outcome.errorMessage, time.networkFingerprint,
+                time.wallTimeMs, measurementType)
+        }
+        // A manual country assigned after this probe started takes precedence over its old lookup.
+        return if (current.manualCountryCode != profile.manualCountryCode) result.copy(
+            countryCode = current.countryCode,
+            countryConfidence = current.countryConfidence,
+            countrySource = current.countrySource,
+            countryVerifiedAt = current.countryVerifiedAt,
+            exitIp = current.exitIp
+        ) else result
+    }
 
     fun classifyError(message: String?, throwable: Throwable? = null): ErrorCategory =
         ErrorClassifier.classify(message, throwable).category

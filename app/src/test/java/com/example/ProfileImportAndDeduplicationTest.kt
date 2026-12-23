@@ -179,18 +179,11 @@ class ProfileImportAndDeduplicationTest {
         repository.setProfileEnabled(nodeId, false)
         val subNode1 = repository.getAllProfiles().first { it.id == nodeId }
         val disabledAt = subNode1.disabledAt
-        repository.updateProfileHealth(
-            subNode1.copy(
-                healthStatus = HealthStatus.WORKING.name,
-                lastSuccessAt = 123_456L,
-                countryCode = "DE",
-                countryConfidence = CountryConfidence.VERIFIED.name,
-                countrySource = CountrySource.EXIT_VERIFIED.name,
-                countryVerifiedAt = 123_456L,
-                exitIp = "203.0.113.10",
-                lastMeasurementType = "PROXY_HTTP_204"
-            )
-        )
+        repository.recordProfileObservations(listOf(com.example.core.ProfileHealthObservation(
+            subNode1, com.example.core.HealthObservationTime(1L, "wifi:test", 1L, 123_456L),
+            com.example.core.ProbeOutcome(success = true, exitIp = "203.0.113.10", verifiedCountryCode = "DE"),
+            com.example.data.model.MeasurementType.PROXY_HTTP_204
+        ))) { 1L }
 
         // Refresh with subLink1 (renamed) + duplicate subLink1 + new subLink3
         val subLink1Renamed = "vless://11111111-2222-3333-4444-555555555555@one.example:443?security=tls#SubNode1-Updated"

@@ -14,13 +14,17 @@ import com.example.LuxyVpnApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.core.SensitiveDataRedactor
+import com.example.core.VpnMode
 import com.example.data.model.ConnectionState
 import com.example.i18n.LocaleManager
 import com.example.xraycore.BuiltInNetworkDefaults
 import com.example.xraycore.VpnSocketProtector
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -28,6 +32,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Owns the TUN device and the native core lifetime.
@@ -41,6 +46,9 @@ class LuxyVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunAttempt = 0L
+    private var drainingFd: Deferred<Unit>? = null
+    @Volatile private var lastStartAttempt = 0L
+    @Volatile private var lastStartId = 0
     @Volatile private var destroyed = false
     private val notificationLock = Any()
     private var notificationState: ConnectionState? = null
@@ -57,6 +65,7 @@ class LuxyVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        tunnelManager?.onServiceCreated(this)
         VpnSocketProtector.attach(this)
         createNotificationChannel()
         serviceScope.launch(Dispatchers.Main) {
@@ -68,29 +77,25 @@ class LuxyVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         val action = intent?.action
         when (action) {
             ACTION_STOP -> {
                 val command = intent ?: return START_NOT_STICKY
-                val request = command.getLongExtra(EXTRA_REQUEST_ID, -1L)
-                serviceScope.launch {
-                    lifecycleMutex.withLock {
-                        if (tunnelManager?.isCurrentRequest(request) != true) return@withLock
-                        stopTunnel()
-                        stopSelf(startId)
-                    }
-                }
+                val cutoff = command.getLongExtra(EXTRA_ATTEMPT_ID, -1L)
+                if (cutoff < 0L) return START_NOT_STICKY
+                requestStop(cutoff, startId)
             }
             ACTION_START -> {
                 val command = intent ?: return START_NOT_STICKY
                 val mtu = command.getIntExtra(EXTRA_MTU, 1400).coerceIn(1280, 1500)
                 val attempt = command.getLongExtra(EXTRA_ATTEMPT_ID, -1L)
+                lastStartAttempt = maxOf(lastStartAttempt, attempt)
                 startForegroundNotification(tunnelManager)
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         val manager = tunnelManager
                         if (destroyed) {
-                            manager?.onServiceDestroyed(attempt)
                             stopSelf(startId)
                             return@withLock
                         }
@@ -121,9 +126,10 @@ class LuxyVpnService : VpnService() {
         destroyed = true
         cleanupScope.launch {
             lifecycleMutex.withLock {
-                val attempt = tunAttempt
-                stopTunnel()
-                tunnelManager?.onServiceDestroyed(attempt)
+                val attempt = maxOf(lastStartAttempt, tunAttempt)
+                val closed = closeTunnel(attempt)
+                clearNotification()
+                tunnelManager?.onServiceDestroyed(attempt, closed, this@LuxyVpnService)
                 VpnSocketProtector.detach(this@LuxyVpnService)
             }
         }
@@ -133,24 +139,42 @@ class LuxyVpnService : VpnService() {
 
     override fun onRevoke() {
         tunnelManager?.disconnect("VPN permission revoked by system")
-        serviceScope.launch {
-            lifecycleMutex.withLock {
-                stopTunnel()
-                stopSelf()
-            }
-        }
         super.onRevoke()
     }
 
-    private fun startTunnel(mtu: Int, attempt: Long) {
+    internal fun requestStop(cutoff: Long, startId: Int = lastStartId) {
+        cleanupScope.launch {
+            lifecycleMutex.withLock {
+                val closed = closeTunnel(cutoff)
+                if (lastStartAttempt <= cutoff && stopSelfResult(startId)) clearNotification()
+                tunnelManager?.onServiceStopped(cutoff, closed)
+                if (!closed) drainingFd?.invokeOnCompletion { failure ->
+                    if (failure == null) tunnelManager?.onServiceStopped(cutoff, true)
+                }
+            }
+        }
+    }
+
+    private suspend fun startTunnel(mtu: Int, attempt: Long) {
         val manager = tunnelManager
         if (manager == null) {
             stopSelf()
             return
         }
-        val prevAttempt = tunAttempt
-        tunAttempt = 0L
-        if (prevAttempt > 0L) manager.stopCore(prevAttempt)
+        if (!awaitDrainingFd()) {
+            manager.onTunnelFailed(attempt, "Previous VPN core did not finish stopping")
+            return
+        }
+        if (tunAttempt > 0L) {
+            val stopped = manager.stopCore(tunAttempt)
+            if (!awaitNativeStop(stopped)) {
+                releaseTunWhenStopped(stopped)
+                manager.onTunnelFailed(attempt, "Previous VPN core did not finish stopping")
+                return
+            }
+            tunAttempt = 0L
+        }
+        if (destroyed || !manager.isCurrentAttempt(attempt)) return
         val fd = tunInterface ?: establishTunInterface(mtu)
         if (fd == null) {
             manager.onTunnelFailed(attempt, "Unable to establish the VPN interface")
@@ -160,12 +184,9 @@ class LuxyVpnService : VpnService() {
         manager.attachTun(attempt, fd.fd)
             .onSuccess {
                 if (!destroyed && manager.isCurrentAttempt(attempt)) {
-                    val alwaysOn = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn()
-                    val lockdown = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isLockdownEnabled()
-                    manager.onTunnelEstablished(attempt, alwaysOn, lockdown)
+                    manager.onTunnelEstablished(attempt, ::readVpnMode)
                 } else {
-                    manager.stopCore(attempt)
-                    if (destroyed) manager.onServiceDestroyed(attempt)
+                    closeTunnel(attempt)
                 }
             }
             .onFailure { failure ->
@@ -173,7 +194,7 @@ class LuxyVpnService : VpnService() {
                     failure.message ?: failure.cause?.message ?: "The VPN core could not start this server",
                     activeProfile = manager.telemetry.value.activeNode
                 )
-                manager.stopCore(attempt)
+                closeTunnel(attempt)
                 manager.onTunnelFailed(attempt, safeMessage)
             }
     }
@@ -197,23 +218,36 @@ class LuxyVpnService : VpnService() {
         }
     }
 
-    private fun closeTunFd() {
-        try {
-            tunInterface?.close()
-        } catch (_: Exception) {
-        }
+    private fun readVpnMode(): VpnMode? =
+        if (destroyed || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) null
+        else VpnMode(isAlwaysOn(), isLockdownEnabled())
+
+    private suspend fun closeTunnel(throughAttempt: Long): Boolean {
+        if (tunAttempt > throughAttempt) return true
+        val stopped = tunAttempt.takeIf { it > 0L }?.let { tunnelManager?.stopCore(it) }
+        releaseTunWhenStopped(stopped)
+        return awaitDrainingFd()
+    }
+
+    private fun releaseTunWhenStopped(nativeStop: Deferred<Unit>?) {
+        val fd = tunInterface ?: return
         tunInterface = null
-    }
-
-    private fun closeTunnel() {
-        val attempt = tunAttempt
         tunAttempt = 0L
-        if (attempt > 0L) tunnelManager?.stopCore(attempt)
-        closeTunFd()
+        // The cleanup scope outlives onDestroy. A stalled JNI call never causes early FD close.
+        drainingFd = closeTunAfterNativeStop(cleanupScope, nativeStop) { closeTunFd(fd) }
     }
 
-    private fun stopTunnel() {
-        closeTunnel()
+    private fun closeTunFd(fd: ParcelFileDescriptor) {
+        runCatching { fd.close() }
+    }
+
+    private suspend fun awaitDrainingFd(): Boolean {
+        val closed = drainingFd?.let { awaitNativeStop(it) } ?: true
+        if (closed) drainingFd = null
+        return closed
+    }
+
+    private fun clearNotification() {
         synchronized(notificationLock) {
             notificationState = null
             pendingAlwaysOnStart = null
@@ -312,10 +346,22 @@ class LuxyVpnService : VpnService() {
         const val ACTION_STOP = "com.example.vpn.STOP"
         const val EXTRA_MTU = "extra_mtu"
         const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
-        const val EXTRA_REQUEST_ID = "extra_request_id"
         private const val CHANNEL_ID_PREFIX = "luxyvpn_tunnel_channel"
         private const val NOTIFICATION_ID = 10808
         private val lifecycleMutex = Mutex()
         private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }
+
+/** Returns the FD-close acknowledgment; the caller can wait without owning the cleanup lifetime. */
+internal fun closeTunAfterNativeStop(
+    cleanupScope: CoroutineScope,
+    nativeStop: Deferred<Unit>?,
+    closeFd: () -> Unit
+): Deferred<Unit> = cleanupScope.async(start = CoroutineStart.UNDISPATCHED) {
+    nativeStop?.await()
+    closeFd()
+}
+
+internal suspend fun awaitNativeStop(stopped: Deferred<Unit>): Boolean =
+    withTimeoutOrNull(3_000L) { stopped.await(); true } ?: false

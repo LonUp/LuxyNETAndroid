@@ -6,17 +6,18 @@ import android.net.VpnService
 import android.os.SystemClock
 import com.example.core.AutomaticServerSelector
 import com.example.core.ClientPolicy
-import com.example.core.ConfigurationHealthTracker
 import com.example.core.ErrorClassifier
-import com.example.core.ConfigFingerprint
 import com.example.core.ExitCountryVerifier
 import com.example.core.GeoIpDatabase
-import com.example.core.NetworkFingerprintProvider
+import com.example.core.HealthObservationTime
+import com.example.core.ProbeOutcome
+import com.example.core.ProfileHealthObservation
 import com.example.core.ServerCountryResolver
 import com.example.core.SensitiveDataRedactor
 import com.example.core.TunnelLeakChecker
 import com.example.core.VpnPosture
 import com.example.core.VpnPostureInspector
+import com.example.core.VpnMode
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ConnectionState
 import com.example.data.model.CountryConfidence
@@ -29,23 +30,32 @@ import com.example.data.model.VerificationState
 import com.example.data.repository.LuxyVpnRepository
 import com.example.xraycore.LuxyVpnCore
 import com.example.xraycore.TunnelConnectivityCheck
+import com.example.xraycore.VerificationEndpoint
+import com.example.xraycore.VerificationTransport
 import com.example.xraycore.XrayBackend
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 
 class TunnelManager internal constructor(
@@ -55,14 +65,15 @@ class TunnelManager internal constructor(
     private val exitCountryVerifier: ExitCountryVerifier = ExitCountryVerifier(
         geoIpLookup = { ip -> GeoIpDatabase.getInstance(context)?.lookupCountry(ip) }
     ),
-    private val networkFingerprintProvider: () -> String = { NetworkFingerprintProvider.current(context) },
     private val leakChecker: TunnelLeakChecker = TunnelLeakChecker(),
     private val networkMonitorFactory: (Context) -> NetworkMonitor = { NetworkMonitor(it) },
     private val trafficStatsProvider: (() -> Pair<Long, Long>)? = null,
     private val recoveryDelayMs: (Int) -> Long = { attempt ->
         1_000L * (1L shl (attempt - 1).coerceIn(0, 2))
     },
-    private val vpnPostureProvider: () -> VpnPosture? = { VpnPostureInspector.inspect(context) }
+    private val vpnPostureProvider: () -> VpnPosture? = { VpnPostureInspector.inspect(context) },
+    private val verificationTransport: (VerificationEndpoint) -> VerificationTransport = ::VerificationTransport,
+    private val serviceStopTimeoutMs: Long = SERVICE_STOP_TIMEOUT_MS
 ) {
     constructor(context: Context, repository: LuxyVpnRepository) : this(
         context = context,
@@ -73,6 +84,7 @@ class TunnelManager internal constructor(
     private val tunnelMutex = Mutex()
     private val connectionRequests = AtomicLong(0L)
     private val attempts = AtomicLong(0L)
+    @Volatile private var attemptOwner: AttemptOwner? = null
     @Volatile private var lastHandledFailureAttempt = 0L
     private val core = LuxyVpnCore(XrayBackend(context) { attempt ->
         onTunnelFailed(attempt, "VPN core stopped")
@@ -98,8 +110,8 @@ class TunnelManager internal constructor(
     @Volatile private var lastSelectedCountryCode: String? = null
     @Volatile private var connectionDeadlineMs = 0L
     @Volatile private var intentionalDisconnect = false
-    @Volatile private var lastNetworkSnapshot = networkMonitor.currentSnapshot()
-    @Volatile private var networkAvailable = lastNetworkSnapshot.available
+    private var lastNetworkRoute = networkMonitor.routes.value
+    private val networkAvailable: Boolean get() = networkMonitor.routes.value.snapshot.available
     @Volatile private var detailsExpanded = false
     @Volatile private var appForegrounded = false
     private val _telemetry = MutableStateFlow(TunnelTelemetry())
@@ -110,14 +122,32 @@ class TunnelManager internal constructor(
     @Volatile private var recoveryJob: Job? = null
     @Volatile private var recoveryTimeoutJob: Job? = null
     @Volatile private var trafficStatsJob: Job? = null
-    @Volatile private var serviceStarted = false
+    private val serviceLock = Any()
+    private var serviceStartAttempt = NO_SERVICE
+    private var serviceInstance: LuxyVpnService? = null
+    private val pendingServiceStops = mutableMapOf<Long, CompletableDeferred<Boolean>>()
+    private var establishedTunnel: EstablishedTunnel? = null
+
+    private class EstablishedTunnel(val attempt: Long, val readMode: () -> VpnMode?)
+    private class AttemptOwner(val request: Long, val attempt: Long)
 
     init {
+        networkMonitor.start()
+        lastNetworkRoute = networkMonitor.routes.value
         scope.launch {
-            networkMonitor.snapshots.collect { snapshot ->
-                if (snapshot != lastNetworkSnapshot) onNetworkSnapshot(snapshot)
-            }
+            networkMonitor.routes.collect(::onNetworkRoute)
         }
+    }
+
+    internal fun currentNetworkGeneration(): Long = networkMonitor.sample().generation
+
+    internal fun observeHealth(): HealthObservationTime {
+        val observedAt = System.nanoTime()
+        val wallTime = System.currentTimeMillis()
+        val route = networkMonitor.sample()
+        return HealthObservationTime(
+            route.generation, route.snapshot.fingerprint, observedAt, wallTime
+        )
     }
 
     fun isVpnPermissionGranted(): Boolean = VpnService.prepare(context) == null
@@ -125,6 +155,27 @@ class TunnelManager internal constructor(
     fun prepareVpnIntent(): Intent? = VpnService.prepare(context)
 
     internal fun currentAttemptId(): Long = attempts.get()
+    internal fun currentRequestId(): Long = connectionRequests.get()
+
+    internal suspend fun switchCountryAndConnect(
+        target: String?,
+        expectedRequest: Long
+    ): AutomaticServerSelector.SelectionPlan? = tunnelMutex.withLock {
+        val caller = currentCoroutineContext()
+        repository.commitCountrySwitch(
+            target, activeNetworkFingerprint(),
+            stillCurrent = {
+                caller.isActive && isCurrentRequest(expectedRequest) &&
+                    _telemetry.value.connectionState != ConnectionState.DISCONNECTING
+            }
+        ) { eligible ->
+            val retiring = attempts.get()
+            connectCandidates(eligible, target)
+            // Eligibility and selection are committed. Start retiring this owner while the
+            // library snapshot is still protected; the service will await stop before reusing TUN.
+            if (retiring > 0) core.stopCore(retiring)
+        }
+    }
 
     fun isTunnelActiveOrConnecting(): Boolean {
         val s = _telemetry.value.connectionState
@@ -142,9 +193,7 @@ class TunnelManager internal constructor(
     ) {
         intentionalDisconnect = false
         lastSelectedCountryCode = ServerCountryResolver.normalizeCode(selectedCountryCode)
-        networkMonitor.start()
-        lastNetworkSnapshot = networkMonitor.currentSnapshot()
-        networkAvailable = lastNetworkSnapshot.available
+        networkMonitor.sample()
         val eligible = profiles.asSequence()
             .filter { ClientPolicy.isSupported(it) && it.isEnabled }
             .distinctBy { it.id }
@@ -175,7 +224,7 @@ class TunnelManager internal constructor(
                 deadlineJob = null
                 publishConnectionFailure("Connection timed out; try again")
                 core.stopCore(cutoff)
-                stopService(request)
+                stopService(cutoff)
             }
         }
         scope.launch {
@@ -199,7 +248,7 @@ class TunnelManager internal constructor(
         if (!isCurrentRequest(request)) return
         val cutoff = attempts.incrementAndGet()
         core.stopCore(cutoff)
-        stopService(request)
+        stopService(cutoff)
         publishConnectionFailure(lastFailure)
     }
 
@@ -209,9 +258,12 @@ class TunnelManager internal constructor(
         state: ConnectionState
     ): Boolean {
         if (!isCurrentRequest(request)) return false
+        if (verificationJob !== currentCoroutineContext().job) verificationJob?.cancel()
+        establishedTunnel = null
         trafficStatsJob?.cancel()
         trafficStatsJob = null
         val attempt = attempts.incrementAndGet()
+        attemptOwner = AttemptOwner(request, attempt)
         _telemetry.value = resetSessionTelemetry(_telemetry.value).copy(
             connectionState = state,
             activeNode = profile,
@@ -229,18 +281,17 @@ class TunnelManager internal constructor(
         return try {
             val settings = ClientPolicy.settings(repository.getSettings())
             if (!isCurrentRequest(request)) return false
-            core.startCore(profile, settings, attempt).getOrThrow()
+            core.startCore(profile, settings, attempt)
+            if (!isCurrentRequest(request)) {
+                core.stopCore(attempt)
+                return false
+            }
             val intent = Intent(context, LuxyVpnService::class.java).apply {
                 action = LuxyVpnService.ACTION_START
                 putExtra(LuxyVpnService.EXTRA_MTU, settings.mtu)
                 putExtra(LuxyVpnService.EXTRA_ATTEMPT_ID, attempt)
             }
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            serviceStarted = true
+            startService(intent, attempt)
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -249,15 +300,16 @@ class TunnelManager internal constructor(
         }
     }
 
-    suspend fun disconnectAndAwait(reason: String? = null) {
-        disconnectJob(reason).join()
+    suspend fun disconnectAndAwait(reason: String? = null): Boolean {
+        val disconnect = disconnectJob(reason)
+        return withTimeoutOrNull(serviceStopTimeoutMs + 1_000L) { disconnect.await() } == true
     }
 
     fun disconnect(reason: String? = null) {
         disconnectJob(reason)
     }
 
-    private fun disconnectJob(reason: String?): Job {
+    private fun disconnectJob(reason: String?): Deferred<Boolean> {
         intentionalDisconnect = true
         val request = connectionRequests.incrementAndGet()
         val cutoff = attempts.incrementAndGet()
@@ -270,18 +322,30 @@ class TunnelManager internal constructor(
         deadlineJob?.cancel()
         trafficStatsJob?.cancel()
         trafficStatsJob = null
-        networkMonitor.stop()
         _telemetry.value = resetSessionTelemetry(_telemetry.value).copy(connectionState = ConnectionState.DISCONNECTING)
-        return scope.launch {
+        // Offload native stop immediately. The service will await the same per-owner handle.
+        val nativeStop = core.stopCore(cutoff)
+        return scope.async {
+            val completion = stopService(cutoff)
+            val stopped = withTimeoutOrNull(serviceStopTimeoutMs) {
+                val serviceClosed = completion?.await() ?: true
+                if (serviceClosed) nativeStop.await()
+                serviceClosed
+            } == true
+            synchronized(serviceLock) { pendingServiceStops.remove(cutoff) }
             tunnelMutex.withLock {
-                if (!isCurrentRequest(request)) return@withLock
-                core.stopCore(cutoff)
-                candidates = emptyList()
-                recoveryCandidates = emptyList()
-                stopService(request)
-                publishIdle(ConnectionState.DISCONNECTED, null)
-                repository.logEvent(LogLevel.INFO, LogCategory.TUNNEL, reason ?: "VPN disconnected")
+                if (isCurrentRequest(request)) {
+                    candidates = emptyList()
+                    establishedTunnel = null
+                    if (stopped) {
+                        publishIdle(ConnectionState.DISCONNECTED, null)
+                        repository.logEvent(LogLevel.INFO, LogCategory.TUNNEL, reason ?: "VPN disconnected")
+                    } else {
+                        publishConnectionFailure("The VPN service did not finish stopping")
+                    }
+                }
             }
+            stopped
         }
     }
 
@@ -303,13 +367,12 @@ class TunnelManager internal constructor(
             activeLatencyMs = -1,
             verificationState = VerificationState.FAILED
         )
-        networkMonitor.stop()
         scope.launch {
             tunnelMutex.withLock {
                 if (!isCurrentRequest(request)) return@withLock
                 core.stopCore(cutoff)
                 candidates = emptyList()
-                stopService(request)
+                stopService(cutoff)
                 publishIdle(ConnectionState.ERROR, message)
                 val current = _telemetry.value
                 val classified = ErrorClassifier.classify(message, activeProfile = current.activeNode)
@@ -327,27 +390,81 @@ class TunnelManager internal constructor(
         }
     }
 
-    private fun stopService(request: Long) {
-        if (!serviceStarted) return
-        serviceStarted = false
+    private fun startService(intent: Intent, attempt: Long) = synchronized(serviceLock) {
+        // Publish the queued generation before the service can acknowledge an older stop.
+        val previous = serviceStartAttempt
+        serviceStartAttempt = attempt
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (failure: Exception) {
+            serviceStartAttempt = previous
+            throw failure
+        }
+    }
+
+    private fun stopService(cutoff: Long): Deferred<Boolean>? {
+        val (service, completion) = synchronized(serviceLock) {
+            if (serviceStartAttempt == NO_SERVICE) return null
+            // A queued start that has not created a service cannot have installed a TUN.
+            // Its generation is already invalidated, so delivery of that start is harmless.
+            val service = serviceInstance
+            if (service == null) {
+                if (serviceStartAttempt <= cutoff) serviceStartAttempt = NO_SERVICE
+                return null
+            }
+            pendingServiceStops[cutoff]?.let { return it }
+            service to CompletableDeferred<Boolean>().also { pendingServiceStops[cutoff] = it }
+        }
         val intent = Intent(context, LuxyVpnService::class.java).apply {
             action = LuxyVpnService.ACTION_STOP
-            putExtra(LuxyVpnService.EXTRA_REQUEST_ID, request)
+            putExtra(LuxyVpnService.EXTRA_ATTEMPT_ID, cutoff)
         }
         runCatching { context.startService(intent) }.onFailure {
-            runCatching { context.stopService(intent) }
+            service.requestStop(cutoff)
         }
+        scope.launch {
+            delay(serviceStopTimeoutMs)
+            val expired = synchronized(serviceLock) { pendingServiceStops.remove(cutoff) }
+            expired?.complete(false)
+        }
+        return completion
+    }
+
+    internal fun onServiceStopped(cutoff: Long, closed: Boolean) {
+        val completions = synchronized(serviceLock) {
+            if (closed && serviceStartAttempt <= cutoff) serviceStartAttempt = NO_SERVICE
+            val covered = pendingServiceStops.keys.filter { it == cutoff || (closed && it < cutoff) }
+            covered.mapNotNull(pendingServiceStops::remove)
+        }
+        completions.forEach { it.complete(closed) }
+    }
+
+    internal fun onServiceCreated(service: LuxyVpnService) {
+        synchronized(serviceLock) { serviceInstance = service }
     }
 
     internal fun isCurrentRequest(request: Long): Boolean = connectionRequests.get() == request
 
-    internal fun isCurrentAttempt(attempt: Long): Boolean = attempt > 0L && attempts.get() == attempt
+    internal fun isCurrentAttempt(attempt: Long): Boolean =
+        attemptOwner?.let { it.attempt == attempt && attempts.get() == attempt && isCurrentRequest(it.request) } == true
 
-    internal fun onServiceDestroyed(attempt: Long) {
+    internal fun onServiceDestroyed(attempt: Long, closed: Boolean = true, instance: LuxyVpnService? = null) {
+        val covered = synchronized(serviceLock) {
+            if (serviceInstance === instance) serviceInstance = null
+            val newest = serviceStartAttempt
+            pendingServiceStops.keys.filter { it >= attempt && (newest <= attempt || it < newest) }
+        }
+        covered.forEach { onServiceStopped(it, closed) }
         scope.launch {
             tunnelMutex.withLock {
                 if (!isCurrentAttempt(attempt)) return@withLock
-                serviceStarted = false
+                synchronized(serviceLock) {
+                    if (serviceStartAttempt == attempt) serviceStartAttempt = NO_SERVICE
+                }
                 val state = _telemetry.value.connectionState
                 if (state != ConnectionState.CONNECTING && state != ConnectionState.CONNECTED &&
                     state != ConnectionState.RECONNECTING && state != ConnectionState.FAILOVER
@@ -355,6 +472,7 @@ class TunnelManager internal constructor(
                 connectionRequests.incrementAndGet()
                 attempts.incrementAndGet()
                 verificationJob?.cancel()
+                establishedTunnel = null
                 deadlineJob?.cancel()
                 deadlineJob = null
                 trafficStatsJob?.cancel()
@@ -368,220 +486,159 @@ class TunnelManager internal constructor(
         }
     }
 
-    internal fun attachTun(attempt: Long, tunFd: Int): Result<Unit> =
+    internal suspend fun attachTun(attempt: Long, tunFd: Int): Result<Unit> =
         if (isCurrentAttempt(attempt)) core.attachTun(attempt, tunFd)
         else Result.failure(CancellationException("Connection cancelled"))
 
     internal fun stopCore(throughAttempt: Long) = core.stopCore(throughAttempt)
 
     /** Native startup alone proves nothing about credentials or the remote data path. */
-    internal fun onTunnelEstablished(
-        attempt: Long,
-        alwaysOn: Boolean = false,
-        lockdown: Boolean = false
-    ) {
-        if (!isCurrentAttempt(attempt)) return
-        val request = connectionRequests.get()
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val nowWall = System.currentTimeMillis()
-        resetTrafficBaseline()
-        val trafficBaseline = runCatching { trafficStats() }.getOrDefault(0L to 0L)
-        lastTrafficRx = trafficBaseline.first.coerceAtLeast(0L)
-        lastTrafficTx = trafficBaseline.second.coerceAtLeast(0L)
-        lastTrafficSampleElapsedMs = nowElapsed
-        _telemetry.value = _telemetry.value.copy(
-            verificationState = VerificationState.CHECKING,
-            connectedAtElapsedMs = nowElapsed,
-            connectedSinceMs = nowWall,
-            sessionDurationMs = 0L,
-            rxBytes = 0L,
-            txBytes = 0L,
-            rxBytesPerSec = 0L,
-            txBytesPerSec = 0L,
-            exitIp = null,
-            exitCountryCode = null,
-            exitCountryConfidence = CountryConfidence.UNKNOWN,
-            connectivityVerified = false,
-            exitVerified = false,
-            dnsLeakProtected = false,
-            ipv6LeakProtected = false,
-            vpnPostureAvailable = false,
-            alwaysOnEnabled = alwaysOn,
-            lockdownEnabled = lockdown,
-            networkTransport = lastNetworkSnapshot.transport,
-            networkFingerprint = activeNetworkFingerprint()
-        )
-        runVerification(attempt, request, alwaysOn, lockdown, forceExitRefresh = true)
+    internal fun onTunnelEstablished(attempt: Long, readMode: () -> VpnMode? = { null }) {
+        scope.launch {
+            tunnelMutex.withLock {
+                if (!isCurrentAttempt(attempt) || lastHandledFailureAttempt == attempt ||
+                    core.endpoint(attempt) == null
+                ) return@withLock
+                val tunnel = EstablishedTunnel(attempt, readMode)
+                establishedTunnel = tunnel
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val baseline = runCatching { trafficStats() }.getOrDefault(0L to 0L)
+                lastTrafficRx = baseline.first.coerceAtLeast(0L)
+                lastTrafficTx = baseline.second.coerceAtLeast(0L)
+                lastTrafficSampleElapsedMs = nowElapsed
+                _telemetry.value = clearVerification(_telemetry.value).copy(
+                    connectedAtElapsedMs = nowElapsed,
+                    connectedSinceMs = System.currentTimeMillis(),
+                    sessionDurationMs = 0L,
+                    rxBytes = 0L,
+                    txBytes = 0L
+                )
+                runVerificationLocked(tunnel, networkMonitor.sample())
+            }
+        }
     }
 
     fun retryVerification() {
-        if (_telemetry.value.connectionState != ConnectionState.CONNECTED) return
-        val attempt = attempts.get()
-        runVerification(
-            attempt,
-            connectionRequests.get(),
-            _telemetry.value.alwaysOnEnabled,
-            _telemetry.value.lockdownEnabled,
-            forceExitRefresh = true
-        )
+        scope.launch {
+            tunnelMutex.withLock {
+                if (_telemetry.value.connectionState == ConnectionState.CONNECTED) {
+                    establishedTunnel?.let { runVerificationLocked(it, networkMonitor.sample()) }
+                }
+            }
+        }
     }
 
-    private fun runVerification(
-        attempt: Long,
-        request: Long,
-        alwaysOn: Boolean,
-        lockdown: Boolean,
-        forceExitRefresh: Boolean
-    ) {
+    private fun runVerificationLocked(tunnel: EstablishedTunnel, route: NetworkRoute) {
+        val attempt = tunnel.attempt
         if (!isCurrentAttempt(attempt)) return
-        _telemetry.value = _telemetry.value.copy(
+        val endpoint = core.endpoint(attempt) ?: return
+        val request = attemptOwner?.takeIf { it.attempt == attempt }?.request ?: return
+        val mode = runCatching(tunnel.readMode).getOrNull()
+        _telemetry.value = clearVerification(_telemetry.value).copy(
             verificationState = VerificationState.CHECKING,
-            exitIp = null,
-            exitCountryCode = null,
-            exitCountryConfidence = CountryConfidence.UNKNOWN,
-            connectivityVerified = false,
-            exitVerified = false,
-            dnsLeakProtected = false,
-            ipv6LeakProtected = false,
-            vpnPostureAvailable = false,
+            alwaysOnEnabled = mode?.alwaysOnEnabled,
+            lockdownEnabled = mode?.lockdownEnabled,
+            networkTransport = route.snapshot.transport,
+            networkFingerprint = route.snapshot.fingerprint,
             rxBytesPerSec = 0L,
             txBytesPerSec = 0L
         )
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val verification = coroutineContext.job
-            val isCurrentVerification = { ownsVerification(attempt, request, verification) }
+            val isCurrentVerification = {
+                ownsVerification(attempt, request, verification) && networkMonitor.routes.value == route
+            }
             if (!isCurrentVerification()) return@launch
             val profile = _telemetry.value.activeNode ?: return@launch
-            val netFp = activeNetworkFingerprint()
-            val connectivity = runCatching { connectivityCheck.check() }.getOrNull()
-            ensureActive()
-            if (!isCurrentVerification()) return@launch
-            if (connectivity?.reachable != true) {
-                if (!networkAvailable) {
-                    waitForNetwork(isCurrentVerification)
+            verificationTransport(endpoint).use { transport ->
+                val connectivity = runCatching { connectivityCheck.check(transport, ::observeHealth) }.getOrNull()
+                val observation = connectivity?.observedAt ?: observeHealth()
+                ensureActive()
+                if (!isCurrentVerification()) return@launch
+                if (connectivity?.reachable != true) {
+                    if (!networkAvailable) {
+                        waitForNetwork(isCurrentVerification)
+                    } else {
+                        onTunnelFailed(
+                            attempt,
+                            connectivity?.safeMessage ?: "No server passed the secure connection check",
+                            isCurrentVerification,
+                            observation
+                        )
+                    }
+                    return@launch
+                }
+                val exit = runCatching { exitCountryVerifier.verifyExit(transport) }.getOrNull()
+                if (!isCurrentVerification()) return@launch
+                val country = exit?.countryCode
+                val target = lastSelectedCountryCode
+                val matchesCountry = target == null || country == null || target == country
+                val posture = if (matchesCountry) runCatching(vpnPostureProvider).getOrNull() else null
+                val leak = if (matchesCountry) {
+                    leakChecker.checkObserved(transport, posture, mode, connectivity.proxiedDnsResolved)
                 } else {
-                    onTunnelFailed(
-                        attempt,
-                        connectivity?.safeMessage ?: "No server passed the secure connection check",
-                        isCurrentVerification
-                    )
+                    null
                 }
-                return@launch
-            }
 
-            val exitResult = runCatching {
-                exitCountryVerifier.verifyExit(
-                    cacheKey = "${ConfigFingerprint.compute(profile)}|$netFp",
-                    forceRefresh = forceExitRefresh,
-                    shouldCache = isCurrentVerification
-                )
-            }.getOrNull()
-            if (!isCurrentVerification()) return@launch
-            val targetCountry = lastSelectedCountryCode
-            val verifiedCountry = exitResult?.countryCode
-            val nowMs = System.currentTimeMillis()
-            if (targetCountry != null && verifiedCountry != null && verifiedCountry != targetCountry) {
                 tunnelMutex.withLock {
+                    if (!isCurrentVerification() || currentNetworkGeneration() != observation.networkGeneration) return@withLock
+                    val updated = recordProfileObservation(
+                        profile, observation,
+                        ProbeOutcome(true, connectivity.latencyMs, exitIp = exit?.exitIp, verifiedCountryCode = country)
+                    ) ?: profile
                     if (!isCurrentVerification()) return@withLock
-                    val current = _telemetry.value.activeNode ?: return@withLock
-                    val updated = ConfigurationHealthTracker.recordSuccess(
-                        profile = current,
-                        latencyMs = connectivity.latencyMs ?: current.latencyMs,
-                        networkFingerprint = netFp,
-                        exitIp = exitResult?.exitIp,
-                        verifiedCountryCode = verifiedCountry,
-                        nowMs = exitResult?.verifiedAtMs ?: nowMs,
-                        measurementType = MeasurementType.TUNNEL_CONNECT
-                    )
-                    runCatching { repository.updateProfileHealth(updated) }
+                    if (!matchesCountry) {
+                        _telemetry.value = _telemetry.value.copy(activeNode = updated)
+                        rejectEstablishedCandidateLocked(request, "Server exited in a different country")
+                        return@withLock
+                    }
+                    if (SystemClock.elapsedRealtime() >= connectionDeadlineMs &&
+                        _telemetry.value.connectionState == ConnectionState.CONNECTING
+                    ) {
+                        startNextCandidateLocked(request, "Connection timed out; try again")
+                        return@withLock
+                    }
+                    runCatching { repository.setActiveProfile(updated.id) }
                     if (!isCurrentVerification()) return@withLock
-                    rejectEstablishedCandidateLocked(request, "Server exited in a different country")
-                }
-                return@launch
-            }
-            val posture = runCatching { vpnPostureProvider() }.getOrNull()
-            val leakResult = runCatching {
-                leakChecker.checkObserved(
-                    posture = posture,
-                    alwaysOnEnabled = alwaysOn,
-                    lockdownEnabled = lockdown
-                )
-            }.getOrNull()
 
-            tunnelMutex.withLock {
-                if (!isCurrentVerification()) return@withLock
-                val current = _telemetry.value.activeNode ?: return@withLock
-                val updated = ConfigurationHealthTracker.recordSuccess(
-                    profile = current,
-                    latencyMs = connectivity.latencyMs ?: current.latencyMs,
-                    networkFingerprint = netFp,
-                    exitIp = exitResult?.exitIp,
-                    verifiedCountryCode = verifiedCountry,
-                    nowMs = exitResult?.verifiedAtMs ?: nowMs,
-                    measurementType = MeasurementType.TUNNEL_CONNECT
-                )
-                runCatching { repository.updateProfileHealth(updated) }
-                runCatching { repository.setActiveProfile(updated.id) }
-                if (!isCurrentVerification()) return@withLock
-                if (SystemClock.elapsedRealtime() >= connectionDeadlineMs &&
-                    _telemetry.value.connectionState == ConnectionState.CONNECTING) {
-                    startNextCandidateLocked(request, "Connection timed out; try again")
-                    return@withLock
+                    val verificationState = when {
+                        country.isNullOrBlank() -> VerificationState.INCONCLUSIVE
+                        leak?.proxiedDnsResolved == true && leak.vpnDnsOnly == true &&
+                            leak.dualStackRoutesPresent == true -> VerificationState.VERIFIED
+                        else -> VerificationState.PARTIAL
+                    }
+                    val reconnectAttempt = maxOf(recoveryAttempts, _telemetry.value.reconnectAttempt)
+                    deadlineJob?.cancel()
+                    resetRecoveryState()
+                    _telemetry.update { current ->
+                        if (!isCurrentVerification()) return@update current
+                        current.copy(
+                            connectionState = ConnectionState.CONNECTED,
+                            activeNode = updated,
+                            lastError = null,
+                            activeLatencyMs = connectivity.latencyMs ?: updated.latencyMs ?: -1,
+                            exitIp = exit?.exitIp,
+                            exitCountryCode = country,
+                            exitCountryConfidence = if (country != null) CountryConfidence.VERIFIED else CountryConfidence.UNKNOWN,
+                            socksReachable = true,
+                            exitVerified = country != null,
+                            proxiedDnsResolved = leak?.proxiedDnsResolved == true,
+                            vpnDnsOnly = leak?.vpnDnsOnly,
+                            dualStackRoutesPresent = leak?.dualStackRoutesPresent,
+                            verificationState = verificationState,
+                            lastErrorCategory = if (verificationState == VerificationState.PARTIAL) ErrorCategory.UNKNOWN
+                                else ErrorCategory.NONE,
+                            lastErrorTechnicalDetail = if (verificationState == VerificationState.PARTIAL) {
+                                redactTechnicalDetail(leak?.detail, updated)
+                            } else null,
+                            isFailoverInProgress = false,
+                            reconnectAttempt = reconnectAttempt,
+                            maxReconnectAttempts = MAX_RECOVERY_ATTEMPTS
+                        )
+                    }
+                    candidates = emptyList()
+                    syncTrafficPollingLocked()
                 }
-
-                val exitVerified = !verifiedCountry.isNullOrBlank()
-                val dnsProtected = leakResult?.dnsVerified == true
-                val ipv6Protected = leakResult?.ipv6Routed == true
-                val verification = when {
-                    !exitVerified -> VerificationState.INCONCLUSIVE
-                    dnsProtected && ipv6Protected -> VerificationState.VERIFIED
-                    else -> VerificationState.PARTIAL
-                }
-                val errorCategory = when (verification) {
-                    VerificationState.VERIFIED, VerificationState.INCONCLUSIVE -> ErrorCategory.NONE
-                    else -> ErrorCategory.UNKNOWN
-                }
-                val technicalDetail = if (
-                    verification == VerificationState.VERIFIED ||
-                    verification == VerificationState.INCONCLUSIVE
-                ) null else {
-                    SensitiveDataRedactor.redact(
-                        leakResult?.detail?.takeIf { it.isNotBlank() }
-                            ?: "Exit or leak verification was incomplete",
-                        activeProfile = updated
-                    )
-                }
-                deadlineJob?.cancel()
-                recoveryJob?.cancel()
-                recoveryJob = null
-                _telemetry.value = _telemetry.value.copy(
-                    connectionState = ConnectionState.CONNECTED,
-                    activeNode = updated,
-                    lastError = null,
-                    activeLatencyMs = connectivity.latencyMs ?: updated.latencyMs ?: -1,
-                    networkTransport = lastNetworkSnapshot.transport,
-                    networkFingerprint = netFp,
-                    exitIp = exitResult?.exitIp,
-                    exitCountryCode = verifiedCountry,
-                    exitCountryConfidence = if (exitVerified) CountryConfidence.VERIFIED
-                        else CountryConfidence.UNKNOWN,
-                    connectivityVerified = connectivity.reachable,
-                    exitVerified = exitVerified,
-                    dnsLeakProtected = dnsProtected,
-                    ipv6LeakProtected = ipv6Protected,
-                    vpnPostureAvailable = posture != null,
-                    alwaysOnEnabled = alwaysOn,
-                    lockdownEnabled = lockdown,
-                    verificationState = verification,
-                    lastErrorCategory = errorCategory,
-                    lastErrorTechnicalDetail = technicalDetail,
-                    isFailoverInProgress = false,
-                    reconnectAttempt = recoveryAttempts,
-                    maxReconnectAttempts = MAX_RECOVERY_ATTEMPTS
-                )
-                candidates = emptyList()
-                if (verification == VerificationState.VERIFIED) resetRecoveryState()
-                syncTrafficPollingLocked()
             }
         }
         verificationJob?.cancel()
@@ -590,7 +647,8 @@ class TunnelManager internal constructor(
     }
 
     private fun ownsVerification(attempt: Long, request: Long, job: Job): Boolean =
-        verificationJob === job && !job.isCancelled && isCurrentAttempt(attempt) && isCurrentRequest(request)
+        verificationJob === job && !job.isCancelled && lastHandledFailureAttempt != attempt &&
+            isCurrentAttempt(attempt) && isCurrentRequest(request)
 
     private suspend fun rejectEstablishedCandidateLocked(request: Long, message: String) {
         if (_telemetry.value.connectionState == ConnectionState.CONNECTING) {
@@ -608,7 +666,7 @@ class TunnelManager internal constructor(
     }
 
     internal fun onTunnelFailed(attempt: Long, message: String) {
-        onTunnelFailed(attempt, message, isCurrentVerification = null)
+        onTunnelFailed(attempt, message, isCurrentVerification = null, observation = observeHealth())
     }
 
     @Synchronized
@@ -618,7 +676,12 @@ class TunnelManager internal constructor(
         return true
     }
 
-    private fun onTunnelFailed(attempt: Long, message: String, isCurrentVerification: (() -> Boolean)?) {
+    private fun onTunnelFailed(
+        attempt: Long,
+        message: String,
+        isCurrentVerification: (() -> Boolean)?,
+        observation: HealthObservationTime
+    ) {
         if (isCurrentVerification == null && !claimTunnelFailure(attempt)) return
         scope.launch {
             tunnelMutex.withLock {
@@ -628,10 +691,8 @@ class TunnelManager internal constructor(
                     (!isCurrentVerification() || !claimTunnelFailure(attempt))
                 ) return@withLock
                 verificationJob?.cancel()
-                if (intentionalDisconnect) {
-                    finishIntentionalDisconnectLocked(connectionRequests.get())
-                    return@withLock
-                }
+                establishedTunnel = null
+                if (intentionalDisconnect) return@withLock
                 if (!networkAvailable && message != VPN_INTERFACE_FAILURE) {
                     enterWaitingForNetworkLocked()
                     return@withLock
@@ -647,7 +708,8 @@ class TunnelManager internal constructor(
                 val profile = _telemetry.value.activeNode
                 val classified = ErrorClassifier.classify(message, activeProfile = profile)
                 val category = classified.category.takeUnless { it == ErrorCategory.NONE } ?: ErrorCategory.UNKNOWN
-                if (profile != null) recordProfileFailure(profile, category, classified.userMessage, activeNetworkFingerprint())
+                if (profile != null) recordProfileFailure(profile, category, classified.userMessage, observation)
+                if (!isCurrentAttempt(attempt)) return@withLock
 
                 if (state == ConnectionState.CONNECTING) {
                     _telemetry.value = _telemetry.value.copy(
@@ -683,6 +745,7 @@ class TunnelManager internal constructor(
         immediate: Boolean
     ) {
         if (!isCurrentRequest(request) || intentionalDisconnect) return
+        establishedTunnel = null
         recoveryJob?.cancel()
         trafficStatsJob?.cancel()
         trafficStatsJob = null
@@ -701,6 +764,7 @@ class TunnelManager internal constructor(
             recoveryTimeoutJob = scope.launch {
                 delay(remainingMs)
                 tunnelMutex.withLock {
+                    if (recoveryTimeoutJob !== coroutineContext.job) return@withLock
                     recoveryTimeoutJob = null
                     val state = _telemetry.value.connectionState
                     if (isCurrentRequest(request) && !intentionalDisconnect &&
@@ -724,18 +788,10 @@ class TunnelManager internal constructor(
             recoveryCurrentRetryPending = isTransient(lastRecoveryCategory)
             if (!recoveryCurrentRetryPending) recoveryAttemptedIds += failedProfile.id
         }
-        _telemetry.value = _telemetry.value.copy(
+        _telemetry.value = clearVerification(_telemetry.value).copy(
             connectionState = ConnectionState.FAILOVER,
             lastError = null,
             isFailoverInProgress = true,
-            exitIp = null,
-            exitCountryCode = null,
-            exitCountryConfidence = CountryConfidence.UNKNOWN,
-            connectivityVerified = false,
-            exitVerified = false,
-            dnsLeakProtected = false,
-            ipv6LeakProtected = false,
-            vpnPostureAvailable = false,
             rxBytesPerSec = 0L,
             txBytesPerSec = 0L,
             verificationState = VerificationState.CHECKING,
@@ -784,7 +840,7 @@ class TunnelManager internal constructor(
                 )
                 if (!startProfileLocked(request, next, ConnectionState.FAILOVER)) {
                     val failed = ErrorClassifier.classify("Unable to start this server", activeProfile = next)
-                    recordProfileFailure(next, failed.category, failed.userMessage, activeNetworkFingerprint())
+                    recordProfileFailure(next, failed.category, failed.userMessage, observeHealth())
                     lastRecoveryCategory = failed.category
                     lastRecoveryUserMessage = failed.userMessage
                     lastRecoveryOriginalMessage = "Unable to start this server"
@@ -835,7 +891,7 @@ class TunnelManager internal constructor(
         recoveryJob = null
         val cutoff = attempts.incrementAndGet()
         core.stopCore(cutoff)
-        stopService(request)
+        stopService(cutoff)
         candidates = emptyList()
         val exactInterfaceFailure = lastRecoveryOriginalMessage == VPN_INTERFACE_FAILURE ||
             lastRecoveryUserMessage == VPN_INTERFACE_FAILURE ||
@@ -854,7 +910,7 @@ class TunnelManager internal constructor(
             reconnectAttempt = recoveryAttempts,
             maxReconnectAttempts = MAX_RECOVERY_ATTEMPTS
         )
-        networkMonitor.stop()
+        establishedTunnel = null
         resetRecoveryState()
     }
 
@@ -864,20 +920,18 @@ class TunnelManager internal constructor(
         verificationJob?.cancel()
         trafficStatsJob?.cancel()
         trafficStatsJob = null
-        _telemetry.value = _telemetry.value.copy(
+        val mode = establishedTunnel?.let { runCatching(it.readMode).getOrNull() }
+        val snapshot = networkMonitor.routes.value.snapshot
+        _telemetry.value = clearVerification(_telemetry.value).copy(
             connectionState = ConnectionState.RECONNECTING,
             lastError = WAITING_FOR_NETWORK,
             lastErrorCategory = ErrorCategory.NO_INTERNET,
             lastErrorTechnicalDetail = null,
             isFailoverInProgress = false,
-            exitIp = null,
-            exitCountryCode = null,
-            exitCountryConfidence = CountryConfidence.UNKNOWN,
-            connectivityVerified = false,
-            exitVerified = false,
-            dnsLeakProtected = false,
-            ipv6LeakProtected = false,
-            vpnPostureAvailable = false,
+            alwaysOnEnabled = mode?.alwaysOnEnabled,
+            lockdownEnabled = mode?.lockdownEnabled,
+            networkTransport = snapshot.transport,
+            networkFingerprint = snapshot.fingerprint,
             rxBytesPerSec = 0L,
             txBytesPerSec = 0L,
             verificationState = VerificationState.CHECKING,
@@ -894,179 +948,30 @@ class TunnelManager internal constructor(
         }
     }
 
-    private fun onNetworkSnapshot(snapshot: NetworkSnapshot) {
-        scope.launch {
-            tunnelMutex.withLock {
-                val old = lastNetworkSnapshot
-                lastNetworkSnapshot = snapshot
-                networkAvailable = snapshot.available
-                val state = _telemetry.value.connectionState
-                if (!snapshot.available) {
-                    if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING ||
-                        state == ConnectionState.RECONNECTING || state == ConnectionState.FAILOVER
-                    ) enterWaitingForNetworkLocked()
-                    return@withLock
-                }
-                if (intentionalDisconnect) return@withLock
-
-                if (state == ConnectionState.RECONNECTING) {
-                    val profile = _telemetry.value.activeNode
-                    val classified = ErrorClassifier.classify(
-                        _telemetry.value.lastError,
-                        activeProfile = profile
-                    )
-                    beginRecoveryLocked(
-                        connectionRequests.get(),
-                        profile,
-                        _telemetry.value.lastError ?: WAITING_FOR_NETWORK,
-                        classified,
-                        immediate = true
-                    )
-                } else if (state == ConnectionState.CONNECTED &&
-                    (old.transport != snapshot.transport || old.fingerprint != snapshot.fingerprint)
-                ) {
-                    val attempt = attempts.get()
-                    val request = connectionRequests.get()
-                    _telemetry.value = _telemetry.value.copy(
-                        verificationState = VerificationState.CHECKING,
-                        exitIp = null,
-                        exitCountryCode = null,
-                        exitCountryConfidence = CountryConfidence.UNKNOWN,
-                        connectivityVerified = false,
-                        exitVerified = false,
-                        dnsLeakProtected = false,
-                        ipv6LeakProtected = false,
-                        vpnPostureAvailable = false
-                    )
-                    verificationJob?.cancel()
-                    val job = scope.launch(start = CoroutineStart.LAZY) handoff@{
-                        val handoffJob = coroutineContext.job
-                        val isCurrentHandoff = {
-                            ownsVerification(attempt, request, handoffJob) &&
-                                !intentionalDisconnect && lastNetworkSnapshot == snapshot &&
-                                _telemetry.value.connectionState == ConnectionState.CONNECTED
-                        }
-                        val result = runCatching { connectivityCheck.check() }.getOrNull()
-                        ensureActive()
-                        if (!isCurrentHandoff()) return@handoff
-                        if (result?.reachable != true) {
-                            onTunnelFailed(
-                                attempt,
-                                result?.safeMessage ?: "Tunnel connectivity was lost after a network change",
-                                isCurrentVerification = isCurrentHandoff
-                            )
-                        } else {
-                            refreshVerificationAfterNetworkChange(request, snapshot, result.latencyMs, isCurrentHandoff)
-                        }
-                    }
-                    verificationJob = job
-                    job.start()
-                }
-            }
+    private suspend fun onNetworkRoute(route: NetworkRoute) = tunnelMutex.withLock {
+        if (route == lastNetworkRoute || route != networkMonitor.routes.value) return@withLock
+        lastNetworkRoute = route
+        if (intentionalDisconnect) return@withLock
+        val state = _telemetry.value.connectionState
+        if (!route.snapshot.available) {
+            if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING ||
+                state == ConnectionState.RECONNECTING || state == ConnectionState.FAILOVER
+            ) enterWaitingForNetworkLocked()
+        } else if (state == ConnectionState.RECONNECTING) {
+            val profile = _telemetry.value.activeNode
+            val classified = ErrorClassifier.classify(_telemetry.value.lastError, activeProfile = profile)
+            beginRecoveryLocked(
+                connectionRequests.get(), profile, _telemetry.value.lastError ?: WAITING_FOR_NETWORK,
+                classified, immediate = true
+            )
+        } else if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING ||
+            state == ConnectionState.FAILOVER
+        ) {
+            establishedTunnel?.let { runVerificationLocked(it, route) }
         }
     }
 
-    private suspend fun refreshVerificationAfterNetworkChange(
-        request: Long,
-        snapshot: NetworkSnapshot,
-        latencyMs: Int?,
-        isCurrentHandoff: () -> Boolean
-    ) {
-        val profile = _telemetry.value.activeNode ?: return
-        val exitResult = runCatching {
-            exitCountryVerifier.verifyExit(
-                cacheKey = "${ConfigFingerprint.compute(profile)}|${snapshot.fingerprint}",
-                forceRefresh = true,
-                shouldCache = isCurrentHandoff
-            )
-        }.getOrNull()
-        if (!isCurrentHandoff()) return
-        val country = exitResult?.countryCode
-        val targetCountry = lastSelectedCountryCode
-        if (targetCountry != null && country != null && country != targetCountry) {
-            tunnelMutex.withLock {
-                if (!isCurrentHandoff()) return@withLock
-                val current = _telemetry.value.activeNode ?: return@withLock
-                val updated = ConfigurationHealthTracker.recordSuccess(
-                    profile = current,
-                    latencyMs = latencyMs ?: current.latencyMs,
-                    networkFingerprint = snapshot.fingerprint,
-                    exitIp = exitResult.exitIp,
-                    verifiedCountryCode = country,
-                    nowMs = exitResult.verifiedAtMs,
-                    measurementType = MeasurementType.TUNNEL_CONNECT
-                )
-                runCatching { repository.updateProfileHealth(updated) }
-                if (!isCurrentHandoff()) return@withLock
-                val message = "Server exited in a different country"
-                val classified = ErrorClassifier.classify(message, activeProfile = updated)
-                beginRecoveryLocked(request, updated, message, classified, immediate = false)
-            }
-            return
-        }
-
-        val posture = runCatching { vpnPostureProvider() }.getOrNull()
-        val leakResult = runCatching {
-            leakChecker.checkObserved(
-                posture = posture,
-                alwaysOnEnabled = _telemetry.value.alwaysOnEnabled,
-                lockdownEnabled = _telemetry.value.lockdownEnabled
-            )
-        }.getOrNull()
-        tunnelMutex.withLock {
-            if (!isCurrentHandoff()) return@withLock
-            val current = _telemetry.value.activeNode ?: return@withLock
-            val updated = ConfigurationHealthTracker.recordSuccess(
-                profile = current,
-                latencyMs = latencyMs ?: current.latencyMs,
-                networkFingerprint = snapshot.fingerprint,
-                exitIp = exitResult?.exitIp,
-                verifiedCountryCode = country,
-                nowMs = exitResult?.verifiedAtMs ?: System.currentTimeMillis(),
-                measurementType = MeasurementType.TUNNEL_CONNECT
-            )
-            runCatching { repository.updateProfileHealth(updated) }
-            if (!isCurrentHandoff()) return@withLock
-            val exitVerified = !country.isNullOrBlank()
-            val dnsProtected = leakResult?.dnsVerified == true
-            val ipv6Protected = leakResult?.ipv6Routed == true
-            val verification = when {
-                !exitVerified -> VerificationState.INCONCLUSIVE
-                dnsProtected && ipv6Protected -> VerificationState.VERIFIED
-                else -> VerificationState.PARTIAL
-            }
-            _telemetry.value = _telemetry.value.copy(
-                activeNode = updated,
-                lastError = null,
-                activeLatencyMs = latencyMs ?: updated.latencyMs ?: -1,
-                networkTransport = snapshot.transport,
-                networkFingerprint = snapshot.fingerprint,
-                exitIp = exitResult?.exitIp,
-                exitCountryCode = country,
-                exitCountryConfidence = if (exitVerified) CountryConfidence.VERIFIED
-                    else CountryConfidence.UNKNOWN,
-                connectivityVerified = true,
-                exitVerified = exitVerified,
-                dnsLeakProtected = dnsProtected,
-                ipv6LeakProtected = ipv6Protected,
-                vpnPostureAvailable = posture != null,
-                verificationState = verification,
-                lastErrorCategory = when (verification) {
-                    VerificationState.VERIFIED, VerificationState.INCONCLUSIVE -> ErrorCategory.NONE
-                    else -> ErrorCategory.UNKNOWN
-                },
-                lastErrorTechnicalDetail = if (
-                    verification == VerificationState.VERIFIED ||
-                    verification == VerificationState.INCONCLUSIVE
-                ) null else redactTechnicalDetail(
-                    leakResult?.detail ?: "Exit or leak verification was incomplete",
-                    updated
-                )
-            )
-        }
-    }
-
-    internal fun onNetworkSnapshotForTest(snapshot: NetworkSnapshot) = onNetworkSnapshot(snapshot)
+    internal fun onNetworkSnapshotForTest(snapshot: NetworkSnapshot) = networkMonitor.publishSnapshot(snapshot)
 
     fun setDetailsExpanded(expanded: Boolean) {
         detailsExpanded = expanded
@@ -1093,13 +998,14 @@ class TunnelManager internal constructor(
             return
         }
         if (trafficStatsJob?.isActive == true) return
+        val attempt = attempts.get()
         trafficStatsJob = scope.launch {
             while (true) {
                 val interval = if (detailsExpanded && appForegrounded) 1_000L else 2_000L
                 delay(interval)
                 val (rx, tx) = runCatching { trafficStats() }.getOrDefault(0L to 0L)
                 tunnelMutex.withLock {
-                    if (_telemetry.value.connectionState != ConnectionState.CONNECTED ||
+                    if (!isCurrentAttempt(attempt) || _telemetry.value.connectionState != ConnectionState.CONNECTED ||
                         !appForegrounded
                     ) return@launch
                     val rxDelta = (rx - lastTrafficRx).coerceAtLeast(0L)
@@ -1143,8 +1049,7 @@ class TunnelManager internal constructor(
     }
 
     private fun activeNetworkFingerprint(): String =
-        lastNetworkSnapshot.fingerprint.takeIf { lastNetworkSnapshot.available && it.isNotBlank() }
-            ?: networkFingerprintProvider()
+        networkMonitor.sample().snapshot.fingerprint
 
     private fun isTransient(category: ErrorCategory): Boolean = when (category) {
         ErrorCategory.TIMEOUT,
@@ -1159,26 +1064,34 @@ class TunnelManager internal constructor(
         profile: ServerProfileEntity,
         category: ErrorCategory,
         safeMessage: String,
-        networkFingerprint: String
+        observed: HealthObservationTime
     ) {
-        val failed = ConfigurationHealthTracker.recordFailure(
-            profile = profile,
-            category = category,
-            safeMessage = safeMessage,
-            networkFingerprint = networkFingerprint,
-            measurementType = MeasurementType.TUNNEL_CONNECT
-        )
-        runCatching { repository.updateProfileHealth(failed) }
+        val failed = recordProfileObservation(
+            profile, observed, ProbeOutcome(false, errorCategory = category, errorMessage = safeMessage)
+        ) ?: return
         if (_telemetry.value.activeNode?.id == profile.id) {
             _telemetry.value = _telemetry.value.copy(activeNode = failed)
         }
+    }
+
+    private suspend fun recordProfileObservation(
+        profile: ServerProfileEntity,
+        observed: HealthObservationTime,
+        outcome: ProbeOutcome
+    ): ServerProfileEntity? = try {
+        val observation = ProfileHealthObservation(profile, observed, outcome, MeasurementType.TUNNEL_CONNECT)
+        repository.recordProfileObservations(listOf(observation), ::currentNetworkGeneration).singleOrNull()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     private fun redactTechnicalDetail(detail: String?, profile: ServerProfileEntity?): String? =
         detail?.takeIf { it.isNotBlank() }?.let { SensitiveDataRedactor.redact(it, activeProfile = profile) }
 
     private fun publishIdle(state: ConnectionState, error: String?) {
-        if (state == ConnectionState.ERROR) networkMonitor.stop()
+        establishedTunnel = null
         deadlineJob?.cancel()
         val current = _telemetry.value
         _telemetry.value = resetSessionTelemetry(current).copy(
@@ -1189,6 +1102,7 @@ class TunnelManager internal constructor(
         )
     }
     private fun publishConnectionFailure(message: String) {
+        establishedTunnel = null
         val current = _telemetry.value
         val classified = ErrorClassifier.classify(message, activeProfile = current.activeNode)
         val category = current.lastErrorCategory.takeUnless { it == ErrorCategory.NONE }
@@ -1204,11 +1118,9 @@ class TunnelManager internal constructor(
             ),
             verificationState = VerificationState.FAILED
         )
-        networkMonitor.stop()
     }
 
-
-    private fun resetSessionTelemetry(value: TunnelTelemetry): TunnelTelemetry = value.copy(
+    private fun resetSessionTelemetry(value: TunnelTelemetry): TunnelTelemetry = clearVerification(value).copy(
         connectedSinceMs = 0L,
         connectedAtElapsedMs = 0L,
         sessionDurationMs = 0L,
@@ -1217,16 +1129,8 @@ class TunnelManager internal constructor(
         rxBytesPerSec = 0L,
         txBytesPerSec = 0L,
         activeLatencyMs = -1,
-        exitIp = null,
-        exitCountryCode = null,
-        exitCountryConfidence = CountryConfidence.UNKNOWN,
-        connectivityVerified = false,
-        exitVerified = false,
-        dnsLeakProtected = false,
-        ipv6LeakProtected = false,
-        vpnPostureAvailable = false,
-        alwaysOnEnabled = false,
-        lockdownEnabled = false,
+        networkTransport = "None",
+        networkFingerprint = "offline",
         verificationState = VerificationState.IDLE,
         lastErrorCategory = ErrorCategory.NONE,
         lastErrorTechnicalDetail = null,
@@ -1235,16 +1139,28 @@ class TunnelManager internal constructor(
         maxReconnectAttempts = 0
     )
 
+    private fun clearVerification(value: TunnelTelemetry): TunnelTelemetry = value.copy(
+        exitIp = null,
+        exitCountryCode = null,
+        exitCountryConfidence = CountryConfidence.UNKNOWN,
+        socksReachable = false,
+        exitVerified = false,
+        proxiedDnsResolved = false,
+        vpnDnsOnly = null,
+        dualStackRoutesPresent = null,
+        alwaysOnEnabled = null,
+        lockdownEnabled = null
+    )
+
     internal fun onAlwaysOnStart(): Job? {
         if (isTunnelActiveOrConnecting()) return null
         return scope.launch {
             tunnelMutex.withLock {
                 if (isTunnelActiveOrConnecting()) return@withLock
                 intentionalDisconnect = false
-                serviceStarted = true
-                networkMonitor.start()
-                lastNetworkSnapshot = networkMonitor.currentSnapshot()
-                networkAvailable = lastNetworkSnapshot.available
+                synchronized(serviceLock) {
+                    if (serviceStartAttempt == NO_SERVICE) serviceStartAttempt = 0L
+                }
                 runCatching { repository.ensureMigrated() }
                 val settings = runCatching { repository.getSettings() }.getOrNull()
                 val allProfiles = runCatching { repository.getAllProfiles() }.getOrDefault(emptyList())
@@ -1269,19 +1185,13 @@ class TunnelManager internal constructor(
         }
     }
 
-    private fun finishIntentionalDisconnectLocked(request: Long) {
-        if (!isCurrentRequest(request)) return
-        val cutoff = attempts.incrementAndGet()
-        core.stopCore(cutoff)
-        stopService(request)
-        publishIdle(ConnectionState.DISCONNECTED, null)
-    }
-
     companion object {
         private const val MAX_CONNECTION_ATTEMPTS = 5
         private const val MAX_RECOVERY_ATTEMPTS = 5
         private const val CONNECTION_TIMEOUT_MS = 25_000L
         private const val RECOVERY_WINDOW_MS = 35_000L
+        private const val SERVICE_STOP_TIMEOUT_MS = 5_000L
+        private const val NO_SERVICE = -1L
         private const val WAITING_FOR_NETWORK = "Waiting for network to reconnect…"
         private const val VPN_INTERFACE_FAILURE = "Unable to establish the VPN interface"
     }

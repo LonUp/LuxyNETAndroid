@@ -1,6 +1,7 @@
 package com.example.xraycore
 
 import com.example.core.ErrorClassifier
+import com.example.core.HealthObservationTime
 import com.example.data.model.ErrorCategory
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -9,32 +10,28 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.ConnectionPool
 import okhttp3.Dns
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.IDN
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.Socket
 import java.net.UnknownHostException
-import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlin.coroutines.resume
 
-data class ConnectivityCheckResult(
+internal data class ConnectivityCheckResult(
     val reachable: Boolean,
     val latencyMs: Int? = null,
     val errorCategory: ErrorCategory = ErrorCategory.NONE,
     val safeMessage: String? = null,
     val technicalDetail: String? = null,
-    val dnsVerified: Boolean = false
+    val proxiedDnsResolved: Boolean = false,
+    val observedAt: HealthObservationTime? = null
 )
 
 /**
@@ -42,16 +39,11 @@ data class ConnectivityCheckResult(
  * server addresses, so no local resolver is consulted while the VPN app is excluded from its TUN.
  */
 internal class SocksProxiedDns(
-    private val proxy: Proxy,
+    private val sockets: SocketFactory,
     private val timeoutMs: Int = DEFAULT_TIMEOUT_MS
 ) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname.isBlank()) throw UnknownHostException("Empty hostname")
-        if (proxy == Proxy.NO_PROXY || proxy.type() == Proxy.Type.DIRECT) return Dns.SYSTEM.lookup(hostname)
-        if (proxy.type() != Proxy.Type.SOCKS) {
-            throw UnknownHostException("DNS-over-SOCKS requires a SOCKS proxy")
-        }
-
         val deadlineNs = System.nanoTime() +
             TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1).toLong())
         var lastFailure: UnknownHostException? = null
@@ -104,19 +96,18 @@ internal class SocksProxiedDns(
         deadlineNs: Long
     ): List<InetAddress> {
         val (id, payload) = createQuery(hostname, queryType)
-        Socket(proxy).use { socket ->
+        sockets.createSocket().use { socket ->
             // InetAddress is built from literal octets; neither endpoint can trigger local DNS.
             socket.connect(
                 InetSocketAddress(InetAddress.getByAddress(server), DNS_PORT),
-                remainingTimeoutMs(deadlineNs)
+                remainingMillis(deadlineNs)
             )
-            socket.soTimeout = remainingTimeoutMs(deadlineNs)
             val output = DataOutputStream(socket.getOutputStream())
             output.writeShort(payload.size)
             output.write(payload)
             output.flush()
 
-            val input = DataInputStream(socket.getInputStream())
+            val input = socket.inputBefore(deadlineNs)
             val responseLength = input.readUnsignedShort()
             if (responseLength < DNS_HEADER_LENGTH) throw IOException("Truncated DNS response")
             val response = ByteArray(responseLength)
@@ -124,15 +115,6 @@ internal class SocksProxiedDns(
             return parseResponse(response, id)
         }
     }
-    private fun remainingTimeoutMs(deadlineNs: Long): Int {
-        val remainingNs = deadlineNs - System.nanoTime()
-        if (remainingNs <= 0L) throw SocketTimeoutException("DNS-over-SOCKS timed out")
-        return TimeUnit.NANOSECONDS.toMillis(remainingNs)
-            .coerceAtLeast(1L)
-            .coerceAtMost(Int.MAX_VALUE.toLong())
-            .toInt()
-    }
-
     private fun createQuery(hostname: String, queryType: Int): Pair<Int, ByteArray> {
         val id = java.util.concurrent.ThreadLocalRandom.current().nextInt(0x1_0000)
         val query = ByteArrayOutputStream()
@@ -241,26 +223,14 @@ internal class SocksProxiedDns(
 /** One connection-time data-path check. Never runs periodically and can never dial directly. */
 internal class TunnelConnectivityCheck(
     private val endpoints: List<String> = ENDPOINTS,
-    proxy: Proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", SOCKS_PORT)),
     private val overallTimeoutMs: Long = 4_500L,
-    callTimeoutMs: Long = 4_000L
+    private val callTimeoutMs: Long = 4_000L
 ) {
-    private val usesSocksProxy = proxy.type() == Proxy.Type.SOCKS
-    private val client = OkHttpClient.Builder()
-        .proxy(proxy)
-        .dns(SocksProxiedDns(proxy))
-        .connectTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .readTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
-        .followSslRedirects(false)
-        .build()
-
-    suspend fun isReachable(): Boolean = check().reachable
-
-    suspend fun check(): ConnectivityCheckResult {
+    suspend fun check(
+        transport: VerificationTransport,
+        observe: (() -> HealthObservationTime)? = null
+    ): ConnectivityCheckResult {
+        val client = transport.client(callTimeoutMs)
         val outcome = withTimeoutOrNull(overallTimeoutMs) {
             if (endpoints.isEmpty()) return@withTimeoutOrNull emptyList()
             coroutineScope {
@@ -269,11 +239,11 @@ internal class TunnelConnectivityCheck(
                     launch {
                         try {
                             val request = Request.Builder().url(url).header("Cache-Control", "no-cache").build()
-                            results.trySend(client.newCall(request).returnsNoContent())
+                            results.trySend(client.newCall(request).returnsNoContent(observe))
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            results.trySend(ProbeResult(false, null, false, failure))
+                            results.trySend(ProbeResult(false, null, false, failure, observe?.invoke()))
                         }
                     }
                 }
@@ -296,7 +266,8 @@ internal class TunnelConnectivityCheck(
                 reachable = false,
                 errorCategory = ErrorCategory.TIMEOUT,
                 safeMessage = classified.userMessage,
-                technicalDetail = "Connectivity check timed out"
+                technicalDetail = "Connectivity check timed out",
+                observedAt = observe?.invoke()
             )
         }
         val success = outcome.firstOrNull { it.reachable }
@@ -304,7 +275,8 @@ internal class TunnelConnectivityCheck(
             return ConnectivityCheckResult(
                 reachable = true,
                 latencyMs = success.latencyMs,
-                dnsVerified = success.usedHostname && usesSocksProxy
+                proxiedDnsResolved = success.usedHostname && transport.usesProxiedDns,
+                observedAt = success.observedAt
             )
         }
         val detail = outcome.firstNotNullOfOrNull { it.failure?.message }
@@ -315,16 +287,19 @@ internal class TunnelConnectivityCheck(
             reachable = false,
             errorCategory = classified.category,
             safeMessage = classified.userMessage,
-            technicalDetail = classified.technicalDetail
+            technicalDetail = classified.technicalDetail,
+            observedAt = observe?.invoke()
         )
     }
 
-    private suspend fun Call.returnsNoContent(): ProbeResult = suspendCancellableCoroutine { continuation ->
+    private suspend fun Call.returnsNoContent(
+        observe: (() -> HealthObservationTime)?
+    ): ProbeResult = suspendCancellableCoroutine { continuation ->
         val startedAtNs = System.nanoTime()
         continuation.invokeOnCancellation { cancel() }
         enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) continuation.resume(ProbeResult(false, null, false, e))
+                if (continuation.isActive) continuation.resume(ProbeResult(false, null, false, e, null))
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -335,7 +310,8 @@ internal class TunnelConnectivityCheck(
                         latencyMs = if (reachable) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNs)
                             .coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else null,
                         usedHostname = !isIpLiteral(call.request().url.host),
-                        failure = if (reachable) null else IOException("HTTP ${it.code} from connectivity endpoint")
+                        failure = if (reachable) null else IOException("HTTP ${it.code} from connectivity endpoint"),
+                        observedAt = if (reachable && continuation.isActive) observe?.invoke() else null
                     )
                 }
                 if (continuation.isActive) continuation.resume(result)
@@ -350,11 +326,11 @@ internal class TunnelConnectivityCheck(
         val reachable: Boolean,
         val latencyMs: Int?,
         val usedHostname: Boolean,
-        val failure: Throwable?
+        val failure: Throwable?,
+        val observedAt: HealthObservationTime?
     )
 
     companion object {
-        const val SOCKS_PORT = 10808
         private val ENDPOINTS = listOf(
             "https://www.gstatic.com/generate_204",
             "https://cp.cloudflare.com/generate_204"

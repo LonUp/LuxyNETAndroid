@@ -1,11 +1,13 @@
 package com.example
 
 import com.example.xraycore.TunnelConnectivityCheck
-import java.net.Proxy
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,23 +32,35 @@ class TunnelConnectivityCheckTest {
 
     @Test
     fun concurrentRaceSucceedsQuicklyWhenOneEndpointStalls() = runBlocking {
-        slowOrFailing.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(5, TimeUnit.SECONDS))
-        healthy.enqueue(MockResponse().setResponseCode(204))
+        val stalled = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        slowOrFailing.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                stalled.countDown()
+                release.await()
+                return MockResponse().setResponseCode(503)
+            }
+        }
+        healthy.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(if (stalled.await(5, TimeUnit.SECONDS)) 204 else 500)
+        }
 
         val check = TunnelConnectivityCheck(
             endpoints = listOf(
                 slowOrFailing.url("/generate_204").toString(),
                 healthy.url("/generate_204").toString()
             ),
-            proxy = Proxy.NO_PROXY,
-            overallTimeoutMs = 2_000L,
-            callTimeoutMs = 1_500L
+            overallTimeoutMs = 6_000L,
+            callTimeoutMs = 5_000L
         )
 
-        val startNs = System.nanoTime()
-        assertTrue(check.isReachable())
-        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
-        assertTrue("Expected fast concurrent win, took ${elapsedMs}ms", elapsedMs < 1_500L)
+        try {
+            directVerificationTransport().use { assertTrue(check.check(it).reachable) }
+            assertTrue("Healthy check finished without releasing the other endpoint", release.count == 1L)
+        } finally {
+            release.countDown()
+        }
     }
 
     @Test
@@ -59,11 +73,10 @@ class TunnelConnectivityCheckTest {
                 slowOrFailing.url("/generate_204").toString(),
                 healthy.url("/generate_204").toString()
             ),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         )
 
-        assertFalse(check.isReachable())
+        directVerificationTransport().use { assertFalse(check.check(it).reachable) }
     }
 }

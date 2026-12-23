@@ -1,11 +1,15 @@
 package com.example.data.repository
 
 import androidx.room.withTransaction
+import com.example.core.AutomaticServerSelector
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
+import com.example.core.ConfigurationHealthTracker
 import com.example.core.CountryDetector
 import com.example.core.GeoRulesEngine
 import com.example.core.LuxyBackupManager
+import com.example.core.HealthObservationTime
+import com.example.core.ProfileHealthObservation
 import com.example.core.ProtocolGuardrails
 import com.example.core.ServerCountryResolver
 import com.example.core.SmartCleanupAnalyzer
@@ -33,9 +37,14 @@ import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TrashEntry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
@@ -446,42 +455,46 @@ class LuxyVpnRepository(
         }
     }
 
-    suspend fun updateProfileHealth(updated: ServerProfileEntity) = db.withTransaction {
-        mergeProfileHealth(updated)
-    }
+    private val healthWrites = Mutex()
+    private val lastHealthObservation = mutableMapOf<String, HealthObservationTime>()
+    private class ObservationNetworkChanged : RuntimeException()
 
-    internal suspend fun updateProfileHealthBatch(results: List<ServerProfileEntity>) {
-        if (results.isEmpty()) return
-        db.withTransaction { results.forEach { mergeProfileHealth(it) } }
-    }
-
-    private suspend fun mergeProfileHealth(result: ServerProfileEntity) {
-        val dao = db.serverProfileDao()
-        val current = dao.getById(result.id) ?: return
-        if (current.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(current) } !=
-            result.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(result) } ||
-            (current.lastAttemptAt ?: Long.MIN_VALUE) > (result.lastAttemptAt ?: Long.MIN_VALUE)
-        ) return
-        val newerExit = (result.countryVerifiedAt ?: Long.MIN_VALUE) >
-            (current.countryVerifiedAt ?: Long.MIN_VALUE)
-        dao.upsert(current.copy(
-            healthStatus = result.healthStatus,
-            lastSuccessAt = result.lastSuccessAt,
-            lastAttemptAt = result.lastAttemptAt,
-            lastTestedAt = result.lastTestedAt,
-            latencyMs = result.latencyMs,
-            consecutiveFailures = result.consecutiveFailures,
-            lastErrorCategory = result.lastErrorCategory,
-            lastErrorMessage = result.lastErrorMessage,
-            lastNetworkFingerprint = result.lastNetworkFingerprint,
-            cooldownUntilMs = result.cooldownUntilMs,
-            lastMeasurementType = result.lastMeasurementType,
-            countryCode = if (newerExit) result.countryCode else current.countryCode,
-            countryConfidence = if (newerExit) result.countryConfidence else current.countryConfidence,
-            countrySource = if (newerExit) result.countrySource else current.countrySource,
-            countryVerifiedAt = if (newerExit) result.countryVerifiedAt else current.countryVerifiedAt,
-            exitIp = if (newerExit || current.countryVerifiedAt == null) result.exitIp else current.exitIp
-        ))
+    internal suspend fun recordProfileObservations(
+        observations: List<ProfileHealthObservation>,
+        currentGeneration: () -> Long
+    ): List<ServerProfileEntity> = healthWrites.withLock {
+        if (observations.isEmpty()) return@withLock emptyList()
+        val caller = currentCoroutineContext()
+        // Keep the process-local ordering record consistent even if cancellation arrives as Room
+        // commits. The caller is checked inside the transaction so an abandoned batch rolls back.
+        withContext(NonCancellable) {
+            val committed = try {
+                db.withTransaction {
+                    val generation = currentGeneration()
+                    val dao = db.serverProfileDao()
+                    val written = linkedMapOf<String, Pair<HealthObservationTime, ServerProfileEntity>>()
+                    for (observation in observations) {
+                        caller.ensureActive()
+                        val (profile, time, outcome) = observation
+                        if (!outcome.recordable || time.networkGeneration != generation) continue
+                        val last = written[profile.id]?.first ?: lastHealthObservation[profile.id]
+                        if (last != null && time <= last) continue
+                        val current = dao.getById(profile.id) ?: continue
+                        if (ConfigFingerprint.compute(current) != ConfigFingerprint.compute(profile)) continue
+                        val updated = ConfigurationHealthTracker.applyObservation(current, observation)
+                        dao.upsert(updated)
+                        written[profile.id] = time to updated
+                    }
+                    caller.ensureActive()
+                    if (written.isNotEmpty() && currentGeneration() != generation) throw ObservationNetworkChanged()
+                    written
+                }
+            } catch (_: ObservationNetworkChanged) {
+                return@withContext emptyList()
+            }
+            committed.forEach { (id, result) -> lastHealthObservation[id] = result.first }
+            committed.values.map { it.second }
+        }
     }
 
     suspend fun enrichCountriesWithGeoIp(
@@ -537,6 +550,44 @@ class LuxyVpnRepository(
     suspend fun setSelectedCountry(code: String?) {
         val normalized = ServerCountryResolver.normalizeCode(code)
         updateSettings { it.copy(selectedCountryCode = normalized) }
+    }
+
+    /**
+     * Keeps eligibility stable against subscription replacement/disable until the switch takes
+     * ownership. Read the current manual-source setting in the same DataStore edit that selects.
+     */
+    internal suspend fun commitCountrySwitch(
+        country: String?,
+        networkFingerprint: String,
+        stillCurrent: () -> Boolean,
+        onAccepted: (List<ServerProfileEntity>) -> Unit
+    ): AutomaticServerSelector.SelectionPlan? = db.withTransaction {
+        val profiles = getAllProfiles()
+        val subscriptions = getAllSubscriptions()
+        var plan: AutomaticServerSelector.SelectionPlan? = null
+        var previousCountry: String? = null
+        withContext(NonCancellable) {
+            updateSettings { settings ->
+                if (!stillCurrent()) return@updateSettings settings
+                val latest = AutomaticServerSelector.buildPlan(
+                    profiles, subscriptions, settings.manualConfigsEnabledForConnection, country,
+                    settings.activeProfileId, networkFingerprint
+                )
+                plan = latest
+                previousCountry = settings.selectedCountryCode
+                if (latest is AutomaticServerSelector.SelectionPlan.Candidates) settings.copy(selectedCountryCode = country)
+                else settings
+            }
+            val accepted = plan as? AutomaticServerSelector.SelectionPlan.Candidates
+            if (accepted != null) {
+                if (stillCurrent()) onAccepted(accepted.ordered)
+                else updateSettings { settings ->
+                    if (settings.selectedCountryCode == country) settings.copy(selectedCountryCode = previousCountry)
+                    else settings
+                }
+            }
+        }
+        plan
     }
 
     suspend fun setPinned(id: String, pinned: Boolean) {

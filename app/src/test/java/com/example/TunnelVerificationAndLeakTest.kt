@@ -2,14 +2,20 @@ package com.example
 
 import com.example.core.ExitCountryVerifier
 import com.example.core.TunnelLeakChecker
+import com.example.core.VpnMode
+import com.example.core.VpnPosture
 import com.example.data.model.ErrorCategory
 import com.example.xraycore.SocksProxiedDns
 import com.example.xraycore.TunnelConnectivityCheck
 import com.example.xraycore.XrayEngine
+import com.example.xraycore.VerificationEndpoint
+import com.example.xraycore.VerificationSocketFactory
+import com.example.xraycore.VerificationTransport
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -18,6 +24,7 @@ import java.net.Socket
 import java.net.UnknownHostException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -26,6 +33,8 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -46,12 +55,9 @@ class TunnelVerificationAndLeakTest {
     @Test
     fun socksDnsQueriesAAndAaaaThroughLiteralProxyTargetsAndUsesFallbackResolver() {
         FakeSocksDnsProxy(failPrimaryDns = true).use { fakeProxy ->
-            val dns = SocksProxiedDns(
-                proxy = socksProxy(fakeProxy.port),
-                timeoutMs = 1_000
-            )
-
-            val addresses = dns.lookup("verification.example")
+            val addresses = VerificationSocketFactory(fakeProxy.endpoint).use {
+                SocksProxiedDns(it, timeoutMs = 2_000).lookup("verification.example")
+            }
             fakeProxy.awaitConnections(4)
 
             assertEquals(setOf("1.1.1.1", "8.8.8.8"), fakeProxy.destinations.map { it.first }.toSet())
@@ -66,12 +72,9 @@ class TunnelVerificationAndLeakTest {
     @Test
     fun socksDnsFailureNeverFallsBackToSystemDns() {
         FakeSocksDnsProxy(closeDnsConnection = true).use { fakeProxy ->
-            val dns = SocksProxiedDns(
-                proxy = socksProxy(fakeProxy.port),
-                timeoutMs = 1_000
-            )
-
-            val failure = runCatching { dns.lookup("localhost") }.exceptionOrNull()
+            val failure = VerificationSocketFactory(fakeProxy.endpoint).use {
+                runCatching { SocksProxiedDns(it, timeoutMs = 2_000).lookup("localhost") }.exceptionOrNull()
+            }
             fakeProxy.awaitConnections(4)
 
             assertTrue(failure is UnknownHostException)
@@ -85,102 +88,116 @@ class TunnelVerificationAndLeakTest {
     @Test
     fun connectivityCheckReportsReachabilityAndOnlyClaimsSocksDnsVerification() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(204))
-        val result = TunnelConnectivityCheck(
-            endpoints = listOf(server.url("/generate_204").toString()),
-            proxy = Proxy.NO_PROXY,
-            overallTimeoutMs = 2_000L,
-            callTimeoutMs = 1_500L
-        ).check()
+        val result = directVerificationTransport().use {
+            TunnelConnectivityCheck(
+                endpoints = listOf(server.url("/generate_204").toString()),
+                overallTimeoutMs = 2_000L,
+                callTimeoutMs = 1_500L
+            ).check(it)
+        }
 
         assertTrue(result.reachable)
         assertNotNull(result.latencyMs)
         assertEquals(ErrorCategory.NONE, result.errorCategory)
-        assertFalse(result.dnsVerified)
+        assertFalse(result.proxiedDnsResolved)
     }
 
     @Test
-    fun exitVerificationCacheSupportsRefreshIsolationAndInvalidation() = runBlocking {
-        repeat(6) { server.enqueue(MockResponse().setBody("203.0.113.7\n")) }
-        val verifier = ExitCountryVerifier(
-            endpoints = listOf(server.url("/ip").toString()),
-            proxy = Proxy.NO_PROXY
-        )
-        val key = "profile-1|wifi-a"
-
-        val first = verifier.verifyExit(key)
-        val cached = verifier.verifyExit(key)
-        assertNotNull(first)
-        assertEquals(false, first?.fromCache)
-        assertEquals(true, cached?.fromCache)
-        assertEquals(1, server.requestCount)
-
-        val otherNetwork = verifier.verifyExit("profile-1|wifi-b")
-        assertNotNull(otherNetwork)
-        assertEquals(2, server.requestCount)
-
-        val refreshed = verifier.verifyExit(key, forceRefresh = true)
-        assertNotNull(refreshed)
-        assertEquals(false, refreshed?.fromCache)
-        assertEquals(3, server.requestCount)
-
-        verifier.invalidateCache(key)
-        val afterInvalidation = verifier.verifyExit(key)
-        assertNotNull(afterInvalidation)
-        assertEquals(false, afterInvalidation?.fromCache)
-        assertEquals(4, server.requestCount)
-        val staleKey = "profile-1|wifi-stale"
-        val staleResponse = verifier.verifyExit(staleKey, forceRefresh = true, shouldCache = { false })
-        val afterStaleResponse = verifier.verifyExit(staleKey)
-        assertNotNull(staleResponse)
-        assertEquals(false, afterStaleResponse?.fromCache)
-        assertEquals(6, server.requestCount)
+    fun exitVerificationAlwaysFetchesFreshEvidenceForTheCurrentTransport() = runBlocking {
+        val verifier = ExitCountryVerifier(endpoints = listOf(server.url("/ip").toString()))
+        val addresses = listOf("203.0.113.7", "203.0.113.8", "203.0.113.9")
+        addresses.forEach { server.enqueue(MockResponse().setBody("$it\n")) }
+        directVerificationTransport().use { first ->
+            assertEquals(addresses[0], verifier.verifyExit(first)?.exitIp)
+            assertEquals(addresses[1], verifier.verifyExit(first)?.exitIp)
+        }
+        directVerificationTransport().use { afterHandoff ->
+            assertEquals(addresses[2], verifier.verifyExit(afterHandoff)?.exitIp)
+        }
+        assertEquals(addresses.size, server.requestCount)
     }
 
     @Test
-    fun leakCheckerCombinesDnsPostureAndReportsPlatformFlagsHonestly() = runBlocking {
-        val protected = TunnelLeakChecker(proxy = Proxy.NO_PROXY, dnsProbe = { true }).check(
-            hasIpv6TunRoute = true,
-            hasVpnDnsOnly = true,
-            alwaysOnEnabled = true,
-            lockdownEnabled = false
-        )
-        assertTrue(protected.dnsVerified)
-        assertTrue(protected.ipv6Routed)
-        assertTrue(protected.alwaysOnEnabled)
-        assertFalse(protected.lockdownEnabled)
-        assertTrue(protected.detail.contains("does not assert system-wide leak protection"))
-        assertTrue(protected.detail.contains("Route presence does not verify that all IPv6 traffic is tunneled or blocked."))
-        assertTrue(protected.detail.contains("Local and direct traffic policy is not checked."))
+    fun leakCheckerDistinguishesSuccessfulSocksDnsFromAndroidPosture() = runBlocking {
+        directVerificationTransport().use { transport ->
+            val bothObserved = TunnelLeakChecker(dnsProbe = { true }).checkObserved(
+                transport, VpnPosture(true, true), VpnMode(true, false), proxiedDnsResolved = false
+            )
+            assertTrue(bothObserved.proxiedDnsResolved)
+            assertEquals(true, bothObserved.vpnDnsOnly)
+            assertEquals(true, bothObserved.dualStackRoutesPresent)
+            assertTrue(bothObserved.detail.contains("Always-on VPN is enabled"))
+            assertTrue(bothObserved.detail.contains("VPN lockdown is disabled"))
+            assertTrue(bothObserved.detail.contains("does not assert system-wide leak protection"))
+            assertTrue(bothObserved.detail.contains("Route presence does not verify that all IPv6 traffic is tunneled or blocked."))
+            assertTrue(bothObserved.detail.contains("Local and direct traffic policy is not checked."))
 
-        val missingVpnDnsPosture = TunnelLeakChecker(proxy = Proxy.NO_PROXY, dnsProbe = { true }).check(
-            hasIpv6TunRoute = false,
-            hasVpnDnsOnly = false,
-            alwaysOnEnabled = false,
-            lockdownEnabled = true
-        )
-        assertFalse(missingVpnDnsPosture.dnsVerified)
-        assertFalse(missingVpnDnsPosture.ipv6Routed)
-        assertFalse(missingVpnDnsPosture.alwaysOnEnabled)
-        assertTrue(missingVpnDnsPosture.lockdownEnabled)
+            val missingVpnDnsPosture = TunnelLeakChecker(dnsProbe = { true }).checkObserved(
+                transport, VpnPosture(false, false), VpnMode(false, true), proxiedDnsResolved = false
+            )
+            assertTrue(missingVpnDnsPosture.proxiedDnsResolved)
+            assertEquals(false, missingVpnDnsPosture.vpnDnsOnly)
+            assertEquals(false, missingVpnDnsPosture.dualStackRoutesPresent)
+            assertTrue(missingVpnDnsPosture.detail.contains("Always-on VPN is disabled"))
+            assertTrue(missingVpnDnsPosture.detail.contains("VPN lockdown is enabled"))
 
-        val failedDns = TunnelLeakChecker(proxy = Proxy.NO_PROXY, dnsProbe = { false }).check(
-            hasIpv6TunRoute = true,
-            hasVpnDnsOnly = true,
-            alwaysOnEnabled = false,
-            lockdownEnabled = false
-        )
-        assertFalse(failedDns.dnsVerified)
+            val failedDns = TunnelLeakChecker(dnsProbe = { false }).checkObserved(
+                transport, VpnPosture(true, true), VpnMode(false, false), proxiedDnsResolved = false
+            )
+            assertFalse(failedDns.proxiedDnsResolved)
+            assertEquals(true, failedDns.vpnDnsOnly)
+        }
     }
+
     @Test
     fun unavailableVpnPostureDoesNotClaimLeakProtection() = runBlocking {
-        val result = TunnelLeakChecker(proxy = Proxy.NO_PROXY, dnsProbe = { true }).checkObserved(
-            posture = null,
-            alwaysOnEnabled = false,
-            lockdownEnabled = false
-        )
-        assertFalse(result.dnsVerified)
-        assertFalse(result.ipv6Routed)
+        val result = directVerificationTransport().use {
+            TunnelLeakChecker(dnsProbe = { true }).checkObserved(it, null, null, proxiedDnsResolved = false)
+        }
+        assertTrue(result.proxiedDnsResolved)
+        assertNull(result.vpnDnsOnly)
+        assertNull(result.dualStackRoutesPresent)
         assertTrue(result.detail.contains("VPN platform posture is unavailable"))
+        assertTrue(result.detail.contains("Always-on and lockdown settings are unavailable"))
+    }
+
+    @Test
+    fun listenersRejectNoAuthAndCrossAttemptCredentials() {
+        FakeSocksDnsProxy().use { first ->
+            FakeSocksDnsProxy().use { second ->
+                assertNotEquals(first.endpoint.port, second.endpoint.port)
+                assertNotEquals(first.endpoint.username, second.endpoint.username)
+                assertNotEquals(first.endpoint.password, second.endpoint.password)
+                first.endpoint.requireReady()
+                second.endpoint.requireReady()
+                Socket(Proxy.NO_PROXY).use { socket ->
+                    socket.soTimeout = 2_000
+                    socket.connect(InetSocketAddress("127.0.0.1", first.endpoint.port), 1_000)
+                    socket.getOutputStream().write(byteArrayOf(5, 1, 0))
+                    assertEquals(0x05ff, DataInputStream(socket.getInputStream()).readUnsignedShort())
+                }
+                val wrongAttempt = VerificationEndpoint(first.endpoint.port, second.endpoint.username, second.endpoint.password)
+                assertTrue(runCatching { wrongAttempt.requireReady() }.exceptionOrNull() is IOException)
+            }
+        }
+    }
+
+    @Test
+    fun authenticatedTransportCarriesBothDnsAndHttpAndCannotBeReusedAfterClose() = runBlocking {
+        FakeSocksDnsProxy().use { proxy ->
+            val check = TunnelConnectivityCheck(endpoints = listOf("http://verification.example:8080/check"))
+            val transport = VerificationTransport(proxy.endpoint)
+            transport.use {
+                val result = check.check(it)
+                assertTrue(result.reachable)
+                assertTrue(result.proxiedDnsResolved)
+                proxy.awaitConnections(3)
+                assertEquals(2, proxy.destinations.count { (_, port) -> port == 53 })
+                assertEquals("203.0.113.10" to 8080, proxy.destinations.last())
+            }
+            assertFalse(check.check(transport).reachable)
+            assertEquals(3, proxy.destinations.size)
+        }
     }
 
 
@@ -200,31 +217,32 @@ class TunnelVerificationAndLeakTest {
         assertEquals(0L to 0L, XrayEngine.parseOutboundTrafficStats(null))
     }
 
-    private fun socksProxy(port: Int): Proxy = Proxy(
-        Proxy.Type.SOCKS,
-        InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port)
-    )
-
     /** Minimal local SOCKS5 tunnel endpoint that emulates DNS-over-TCP without external networking. */
     private class FakeSocksDnsProxy(
         private val failPrimaryDns: Boolean = false,
         private val closeDnsConnection: Boolean = false
     ) : Closeable {
+        val endpoint = VerificationEndpoint.allocate()
         private val listener = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), 0))
+            bind(InetSocketAddress(VerificationEndpoint.HOST, endpoint.port))
             soTimeout = 5_000
         }
         private val executor = Executors.newSingleThreadExecutor()
-        private val handledConnections = CopyOnWriteArrayList<Unit>()
+        private val handledConnections = LinkedBlockingQueue<Unit>()
         val destinations = CopyOnWriteArrayList<Pair<String, Int>>()
-        val port: Int get() = listener.localPort
 
         init {
             executor.execute {
                 try {
                     while (!listener.isClosed) {
-                        listener.accept().use(::handleConnection)
+                        listener.accept().use { client ->
+                            try {
+                                handleConnection(client)
+                            } catch (_: java.io.EOFException) {
+                                // The readiness check only authenticates; it never sends CONNECT.
+                            }
+                        }
                     }
                 } catch (_: Exception) {
                     // Closing the fixture ends its accept loop.
@@ -233,9 +251,10 @@ class TunnelVerificationAndLeakTest {
         }
 
         fun awaitConnections(count: Int) {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (handledConnections.size < count && System.nanoTime() < deadline) Thread.sleep(10)
-            assertEquals("SOCKS proxy did not receive the expected DNS queries", count, handledConnections.size)
+            repeat(count) {
+                assertNotNull("SOCKS proxy did not receive the expected CONNECT requests",
+                    handledConnections.poll(5, TimeUnit.SECONDS))
+            }
         }
 
         private fun handleConnection(socket: Socket) {
@@ -243,11 +262,20 @@ class TunnelVerificationAndLeakTest {
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
             val version = input.readUnsignedByte()
-            val methodCount = input.readUnsignedByte()
-            repeat(methodCount) { input.readUnsignedByte() }
+            val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
             if (version != 5) throw AssertionError("Expected SOCKS5 handshake")
-            output.write(byteArrayOf(5, 0))
+            if (2.toByte() !in methods) {
+                output.write(byteArrayOf(5, 0xff.toByte()))
+                return
+            }
+            output.write(byteArrayOf(5, 2))
+            assertEquals(1, input.readUnsignedByte())
+            val user = ByteArray(input.readUnsignedByte()).also(input::readFully).decodeToString()
+            val pass = ByteArray(input.readUnsignedByte()).also(input::readFully).decodeToString()
+            val accepted = user == endpoint.username && pass == endpoint.password
+            output.write(byteArrayOf(1, if (accepted) 0 else 0xff.toByte()))
             output.flush()
+            if (!accepted) return
 
             input.readUnsignedByte() // version
             input.readUnsignedByte() // CONNECT
@@ -270,6 +298,12 @@ class TunnelVerificationAndLeakTest {
             output.flush()
             handledConnections.add(Unit)
 
+            if (remotePort == 8080) {
+                val request = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+                while (!request.readLine().isNullOrEmpty()) Unit
+                output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+                return
+            }
             if (closeDnsConnection) return
             val primaryFailed = failPrimaryDns && destination == "1.1.1.1"
             if (primaryFailed) return

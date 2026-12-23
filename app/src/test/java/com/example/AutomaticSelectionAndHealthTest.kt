@@ -1,13 +1,18 @@
 package com.example
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.AutomaticServerSelector
 import com.example.core.ConfigurationHealthTracker
 import com.example.core.CountryDetector
+import com.example.core.HealthObservationTime
 import com.example.core.ProbeBatchPolicy
 import com.example.core.ProbeOutcome
+import com.example.core.ProfileHealthObservation
 import com.example.core.ServerProbe
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.ServerProfileEntity
@@ -20,18 +25,25 @@ import com.example.data.model.EffectiveHealthState
 import com.example.data.model.ErrorCategory
 import com.example.data.model.HealthPolicy
 import com.example.data.model.HealthStatus
+import com.example.data.model.MeasurementType
 import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
 import com.example.ui.LuxyVpnViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import java.net.InetAddress
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -46,6 +58,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -457,6 +470,94 @@ class AutomaticSelectionAndHealthTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun retestDoesNotStampAnObservationFromBeforeAMidBatchRouteChange() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val early = profile("early-observation")
+        val blocked = profile("late-observation")
+        val earlyTime = CompletableDeferred<HealthObservationTime>()
+        val blockedEntered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val cm = app.getSystemService(ConnectivityManager::class.java)
+            val network = checkNotNull(cm.activeNetwork)
+            Shadows.shadowOf(cm).setNetworkCapabilities(network, ShadowNetworkCapabilities.newInstance().also {
+                Shadows.shadowOf(it).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                Shadows.shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            })
+            repository.saveProfiles(listOf(early, blocked))
+            val vm = LuxyVpnViewModel(app, object : ServerProbe {
+                override suspend fun probe(profile: ServerProfileEntity, verifyExitCountry: Boolean): ProbeOutcome {
+                    if (profile.id == early.id) {
+                        val observed = app.tunnelManager.observeHealth()
+                        earlyTime.complete(observed)
+                        return ProbeOutcome(true, latencyMs = 20, observedAt = observed)
+                    }
+                    blockedEntered.complete(Unit)
+                    release.await()
+                    return ProbeOutcome(true, latencyMs = 25, observedAt = app.tunnelManager.observeHealth())
+                }
+            })
+            vm.retestProfiles(listOf(early.id, blocked.id))
+            val originalGeneration = earlyTime.await().networkGeneration
+            blockedEntered.await()
+            Shadows.shadowOf(cm).setLinkProperties(network, LinkProperties().apply {
+                setDnsServers(listOf(InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9))))
+            })
+            assertTrue(app.tunnelManager.currentNetworkGeneration() > originalGeneration)
+            release.complete(Unit)
+            vm.isRetesting.first { !it }
+            assertEquals(listOf(HealthStatus.UNTESTED.name, HealthStatus.UNTESTED.name),
+                repository.getAllProfiles().map { it.healthStatus })
+        } finally {
+            release.complete(Unit)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun olderRetestInTheSameBatchCannotReplaceALaterTunnelHandshake() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val measured = profile("measured-early")
+        val blocked = profile("batch-still-running")
+        val early = CompletableDeferred<HealthObservationTime>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            repository.saveProfiles(listOf(measured, blocked))
+            val vm = LuxyVpnViewModel(app, object : ServerProbe {
+                override suspend fun probe(profile: ServerProfileEntity, verifyExitCountry: Boolean): ProbeOutcome {
+                    if (profile.id == measured.id) {
+                        val observed = app.tunnelManager.observeHealth()
+                        early.complete(observed)
+                        return ProbeOutcome(false, errorCategory = ErrorCategory.CONNECTION_REFUSED, observedAt = observed)
+                    }
+                    release.await()
+                    return ProbeOutcome(true, latencyMs = 56)
+                }
+            })
+            vm.retestProfiles(listOf(measured.id, blocked.id))
+            val retestTime = early.await()
+            val liveTime = app.tunnelManager.observeHealth()
+            assertTrue(liveTime > retestTime)
+            assertEquals(retestTime.networkGeneration, liveTime.networkGeneration)
+            val live = repository.recordProfileObservations(listOf(
+                ProfileHealthObservation(measured, liveTime,
+                    ProbeOutcome(true, latencyMs = 17, verifiedCountryCode = "DE"), MeasurementType.TUNNEL_CONNECT)
+            ), app.tunnelManager::currentNetworkGeneration).single()
+            release.complete(Unit)
+            vm.isRetesting.first { !it }
+            val stored = repository.getAllProfiles().associateBy { it.id }
+            assertEquals(live, stored.getValue(measured.id))
+            assertEquals(MeasurementType.PROXY_HTTP_204.name, stored.getValue(blocked.id).lastMeasurementType)
+            assertEquals(liveTime.wallTimeMs, stored.getValue(measured.id).lastTestedAt)
+        } finally {
+            release.complete(Unit)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun cancellingHealthCheckKeepsBusyUntilProbeCleanupFinishes() = runBlocking {
         val original = profile("cleanup-in-progress")
         val next = profile("next-health-check")
@@ -507,9 +608,12 @@ class AutomaticSelectionAndHealthTest {
         repository.setProfileEnabled(kept.id, false)
         repository.setPreferred(kept.id, true)
 
-        repository.updateProfileHealthBatch(snapshots.map {
-            ConfigurationHealthTracker.recordSuccess(it, 10, "wifi:test")
-        })
+        repository.recordProfileObservations(snapshots.map {
+            ProfileHealthObservation(
+                it, HealthObservationTime(1L, "wifi:test", 1L, System.currentTimeMillis()),
+                ProbeOutcome(success = true, latencyMs = 10), MeasurementType.PROXY_HTTP_204
+            )
+        }) { 1L }
 
         val current = repository.getAllProfiles().single()
         assertEquals(kept.id, current.id)

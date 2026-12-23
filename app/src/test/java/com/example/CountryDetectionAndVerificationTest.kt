@@ -41,7 +41,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.net.InetAddress
-import java.net.Proxy
 import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
@@ -251,17 +250,16 @@ class CountryDetectionAndVerificationTest {
         server.enqueue(MockResponse().setBody("fl=123\nip=203.0.113.42\nloc=NL\n"))
         val verifier = ExitCountryVerifier(
             endpoints = listOf(server.url("/cdn-cgi/trace").toString()),
-            proxy = Proxy.NO_PROXY,
             geoIpLookup = { ip -> geoDb.lookupCountry(ip) }
         )
-        val res = verifier.verifyExit()
+        val res = directVerificationTransport().use { verifier.verifyExit(it) }
         assertNotNull(res)
         assertEquals("203.0.113.42", res?.exitIp)
         assertEquals("NL", res?.countryCode)
 
         // Private IP must be rejected
         server.enqueue(MockResponse().setBody("192.168.1.10\n"))
-        val privateRes = verifier.verifyExit()
+        val privateRes = directVerificationTransport().use { verifier.verifyExit(it) }
         assertNull(privateRes)
     }
 

@@ -108,7 +108,7 @@ class CountrySelectionViewModelTest {
         }
         assertTrue(autoVm.telemetry.value.activeNode?.id in setOf("us1", "de1", "de2", "unk1"))
         assertFalse(autoVm.uiNotice.value?.contains("No servers responded") == true)
-        withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") }
+        assertTrue(withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") })
 
         withContext(Dispatchers.IO) { app.repository.setSelectedCountry("DE") }
         val deVm = LuxyVpnViewModel(app)
@@ -118,7 +118,7 @@ class CountrySelectionViewModelTest {
                 deVm.telemetry.value.connectionState == ConnectionState.CONNECTING
         }
         assertTrue(deVm.telemetry.value.activeNode?.id in setOf("de1", "de2"))
-        withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") }
+        assertTrue(withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") })
     }
 
     @Test

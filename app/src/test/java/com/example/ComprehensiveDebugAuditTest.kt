@@ -200,7 +200,9 @@ class ComprehensiveDebugAuditTest {
                     else -> "none"
                 }
             )
-            val baseline = XrayConfigCompiler.compileXrayConfigObject(node, StabilitySettings(), emptyList()).toString()
+            val baseline = XrayConfigCompiler.compileXrayConfigObject(
+                node, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+            ).toString()
             for (chaining in ChainingMode.entries) {
                 for (routing in RoutingMode.entries) {
                     val compiled = XrayConfigCompiler.compileXrayConfigObject(
@@ -208,7 +210,7 @@ class ComprehensiveDebugAuditTest {
                             experimentalModeEnabled = true, chainingMode = chaining, routingMode = routing,
                             tlsFragmentEnabled = true, noiseEnabled = true, muxEnabled = true,
                             finalMaskType = "sudoku", echEnabled = true
-                        ), rules, buildNodeForProtocol(ProxyProtocol.TROJAN)
+                        ), rules, buildNodeForProtocol(ProxyProtocol.TROJAN), configTestEndpoint
                     )
                     val outbounds = compiled.getJSONArray("outbounds")
                     val outbound = outbounds.getJSONObject(0)
@@ -222,10 +224,13 @@ class ComprehensiveDebugAuditTest {
             }
         }
         assertTrue(runCatching {
-            XrayConfigCompiler.compileXrayConfigObject(null, StabilitySettings(), emptyList())
+            XrayConfigCompiler.compileXrayConfigObject(
+                null, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+            )
         }.isFailure)
         val socks = XrayConfigCompiler.compileXrayConfigObject(
-            buildNodeForProtocol(ProxyProtocol.SOCKS), StabilitySettings(), emptyList()
+            buildNodeForProtocol(ProxyProtocol.SOCKS), StabilitySettings(), emptyList(),
+            verificationEndpoint = configTestEndpoint
         ).getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings")
             .getJSONArray("servers").getJSONObject(0).getJSONArray("users").getJSONObject(0)
         assertEquals("alice_user", socks.getString("user"))
@@ -317,7 +322,8 @@ class ComprehensiveDebugAuditTest {
                     node = buildNodeForProtocol(protocol),
                     settings = StabilitySettings(),
                     rules = emptyList(),
-                    relayNode = null
+                    relayNode = null,
+                    verificationEndpoint = configTestEndpoint
                 )
             }.exceptionOrNull()
             assertTrue("$protocol must fail loudly", failure != null)

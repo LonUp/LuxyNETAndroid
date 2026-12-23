@@ -13,7 +13,7 @@ import org.json.JSONObject
 import java.util.Locale
 
 /** Emits only the minimal client's audited official Xray configuration subset. */
-object XrayConfigCompiler {
+internal object XrayConfigCompiler {
     const val LUXY_CORE_VERSION = "Xray 26.11.9"
 
 
@@ -111,7 +111,8 @@ object XrayConfigCompiler {
         node: ServerProfileEntity?,
         settings: StabilitySettings,
         rules: List<RoutingRuleEntity>,
-        relayNode: ServerProfileEntity? = null
+        relayNode: ServerProfileEntity? = null,
+        verificationEndpoint: VerificationEndpoint
     ): JSONObject {
         requireNotNull(node) { "No server profile selected" }
         require(ClientPolicy.isSupported(node)) {
@@ -137,9 +138,7 @@ object XrayConfigCompiler {
                 .put(JSONObject().put("tag", "tun-in").put("protocol", "tun")
                     .put("settings", JSONObject().put("name", "luxy0").put("MTU", baseline.mtu))
                     .put("sniffing", BuiltInNetworkDefaults.sniffing()))
-                .put(JSONObject().put("tag", "connection-check").put("protocol", "socks")
-                    .put("listen", "127.0.0.1").put("port", TunnelConnectivityCheck.SOCKS_PORT)
-                    .put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
+                .put(verificationInbound("connection-check", verificationEndpoint)))
             // Xray selects its first outbound when no routing rule matches.
             val outbounds = JSONArray().put(buildOutbound(node))
             BuiltInNetworkDefaults.supportingOutbounds().forEach { outbounds.put(it) }
@@ -152,27 +151,22 @@ object XrayConfigCompiler {
         node: ServerProfileEntity?,
         settings: StabilitySettings,
         rules: List<RoutingRuleEntity>,
-        relayNode: ServerProfileEntity? = null
-    ): String = compileXrayConfigObject(node, settings, rules, relayNode).toString()
+        verificationEndpoint: VerificationEndpoint
+    ): String = compileXrayConfigObject(
+        node, settings, rules, verificationEndpoint = verificationEndpoint
+    ).toString()
 
     /**
      * Compiles an isolated loopback-SOCKS probe config (no TUN inbound, no DNS hijack)
      * for manual retesting and exit-country verification.
      */
-    fun compileProbeConfig(node: ServerProfileEntity, socksPort: Int): String {
+    fun compileProbeConfig(node: ServerProfileEntity, verificationEndpoint: VerificationEndpoint? = null): String {
         require(ClientPolicy.isSupported(node)) {
             "${node.protocol} profile is not supported: insecure or experimental features are disabled"
         }
         val inbounds = JSONArray()
-        if (socksPort > 0) {
-            inbounds.put(
-                JSONObject()
-                    .put("tag", "probe-in")
-                    .put("protocol", "socks")
-                    .put("listen", "127.0.0.1")
-                    .put("port", socksPort)
-                    .put("settings", JSONObject().put("auth", "noauth").put("udp", false))
-            )
+        if (verificationEndpoint != null) {
+            inbounds.put(verificationInbound("probe-in", verificationEndpoint))
         }
         val outbounds = JSONArray()
             .put(buildOutbound(node))
@@ -196,5 +190,18 @@ object XrayConfigCompiler {
             put("routing", routing)
         }.toString()
     }
+
+    private fun verificationInbound(tag: String, endpoint: VerificationEndpoint): JSONObject =
+        JSONObject()
+            .put("tag", tag)
+            .put("protocol", "socks")
+            .put("listen", VerificationEndpoint.HOST)
+            .put("port", endpoint.port)
+            .put("settings", JSONObject()
+                .put("auth", "password")
+                .put("accounts", JSONArray().put(JSONObject()
+                    .put("user", endpoint.username)
+                    .put("pass", endpoint.password)))
+                .put("udp", false))
 
 }

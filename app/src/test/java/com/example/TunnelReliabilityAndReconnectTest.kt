@@ -7,10 +7,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import android.net.LinkAddress
 import android.net.LinkProperties
 import com.example.core.ExitCountryVerifier
+import com.example.core.VpnMode
 import com.example.core.VpnPosture
 import com.example.core.TunnelLeakChecker
 import com.example.core.VpnPostureInspector
@@ -26,13 +28,16 @@ import com.example.data.model.TunnelTelemetry
 import com.example.data.model.VerificationState
 import com.example.data.repository.LuxyVpnRepository
 import com.example.R
+import com.example.directVerificationTransport
 import com.example.xraycore.TunnelConnectivityCheck
 import java.net.InetAddress
-import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -40,6 +45,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -68,6 +74,7 @@ class TunnelReliabilityAndReconnectTest {
     private lateinit var database: LuxyVpnDatabase
     private lateinit var repository: LuxyVpnRepository
     private lateinit var server: MockWebServer
+    private lateinit var serviceStarts: Channel<Long>
     private var manager: TunnelManager? = null
 
     @Before
@@ -77,6 +84,7 @@ class TunnelReliabilityAndReconnectTest {
         repository = LuxyVpnRepository(database, SettingsDataStore(context))
         repository.updateSettings { StabilitySettings() }
         server = MockWebServer().apply { start(InetAddress.getByName("127.0.0.1"), 0) }
+        serviceStarts = Channel(Channel.UNLIMITED)
     }
 
     @After
@@ -117,22 +125,26 @@ class TunnelReliabilityAndReconnectTest {
         networkSnapshotProvider: () -> NetworkSnapshot = { NetworkSnapshot(true, "Wi-Fi", "wifi:test") },
         serviceContext: Context = context
     ): TunnelManager = TunnelManager(
-        context = serviceContext,
+        context = object : ContextWrapper(serviceContext) {
+            override fun startForegroundService(service: Intent): ComponentName? =
+                super.startForegroundService(service).also {
+                    if (service.action == LuxyVpnService.ACTION_START) {
+                        serviceStarts.trySend(service.getLongExtra(LuxyVpnService.EXTRA_ATTEMPT_ID, -1L)).getOrThrow()
+                    }
+                }
+        },
         repository = repository,
         connectivityCheck = TunnelConnectivityCheck(
             endpoints = listOf("http://127.0.0.1:${server.port}/check"),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         ),
         exitCountryVerifier = ExitCountryVerifier(
             endpoints = listOf("http://127.0.0.1:${server.port}/exit"),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L,
             geoIpLookup = geoIpLookup
         ),
-        networkFingerprintProvider = { "wifi:test" },
         leakChecker = TunnelLeakChecker(dnsProbe = dnsProbe),
         networkMonitorFactory = { app ->
             NetworkMonitor(app, debounceMs = 0L, snapshotProvider = networkSnapshotProvider).apply {
@@ -142,7 +154,8 @@ class TunnelReliabilityAndReconnectTest {
         },
         trafficStatsProvider = trafficStats,
         recoveryDelayMs = recoveryDelay,
-        vpnPostureProvider = vpnPostureProvider
+        vpnPostureProvider = vpnPostureProvider,
+        verificationTransport = { directVerificationTransport() }
     ).also { manager = it }
 
     private fun enqueueCheck(code: Int = 204) {
@@ -171,17 +184,20 @@ class TunnelReliabilityAndReconnectTest {
         tunnelManager: TunnelManager,
         profiles: List<ServerProfileEntity>,
         selectedCountryCode: String? = null,
-        alwaysOn: Boolean = false,
-        lockdown: Boolean = false
+        readMode: () -> VpnMode? = { null }
     ): Long {
         enqueueCheck()
         enqueueExit()
         tunnelManager.connectCandidates(profiles, selectedCountryCode)
-        awaitUntil { tunnelManager.currentAttemptId() > 0L && tunnelManager.telemetry.value.activeNode?.id == profiles.first().id }
-        val attempt = tunnelManager.currentAttemptId()
-        tunnelManager.onTunnelEstablished(attempt, alwaysOn, lockdown)
-        awaitUntil { tunnelManager.telemetry.value.connectionState == ConnectionState.CONNECTED }
+        val attempt = awaitServiceStart(tunnelManager)
+        assertEquals(profiles.first().id, tunnelManager.telemetry.value.activeNode?.id)
+        tunnelManager.onTunnelEstablished(attempt, readMode)
+        withTimeout(5_000) { tunnelManager.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
         return attempt
+    }
+
+    private suspend fun awaitServiceStart(tm: TunnelManager): Long = withTimeout(5_000) {
+        serviceStarts.receive().also { assertEquals("Service start generation", tm.currentAttemptId(), it) }
     }
 
     @Test
@@ -199,7 +215,7 @@ class TunnelReliabilityAndReconnectTest {
         }
         enqueueCheck()
         enqueueExit()
-        val retryAttempt = tm.currentAttemptId()
+        val retryAttempt = awaitServiceStart(tm)
         tm.onTunnelEstablished(retryAttempt)
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
 
@@ -207,6 +223,136 @@ class TunnelReliabilityAndReconnectTest {
         assertEquals(VerificationState.VERIFIED, tm.telemetry.value.verificationState)
         assertTrue(tm.telemetry.value.reconnectAttempt > 0)
         assertEquals(ErrorCategory.NONE, tm.telemetry.value.lastErrorCategory)
+    }
+
+    @Test
+    fun acceptedInconclusiveRecoveryStartsAFreshBudgetAfterThePreviousWindow() = runBlocking {
+        val profiles = (1..6).map { profile("fresh-budget-$it") }
+        saveProfiles(*profiles.toTypedArray())
+        val delays = mutableListOf<Int>()
+        val tm = createManager(geoIpLookup = { null }, recoveryDelay = { delays += it; 0L })
+        val initial = connectAndVerify(tm, profiles)
+        tm.onTunnelFailed(initial, "connection timed out")
+        val firstRecovery = awaitServiceStart(tm)
+        enqueueCheck()
+        enqueueExit(country = null)
+        tm.onTunnelEstablished(firstRecovery)
+        val accepted = withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
+        assertEquals(VerificationState.INCONCLUSIVE, accepted.verificationState)
+        assertEquals(1, accepted.reconnectAttempt)
+
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(36))
+        var lost = firstRecovery
+        repeat(5) {
+            tm.onTunnelFailed(lost, "connection timed out")
+            lost = awaitServiceStart(tm)
+            assertEquals(ConnectionState.FAILOVER, tm.telemetry.value.connectionState)
+            assertEquals(it + 1, tm.telemetry.value.reconnectAttempt)
+        }
+        tm.onTunnelFailed(lost, "connection timed out")
+        withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.ERROR } }
+        assertEquals(listOf(1, 1, 2, 3, 4, 5), delays)
+    }
+
+    @Test
+    fun sameFingerprintDifferentNetworkReverifiesAndResamplesLockdown() = runBlocking {
+        val node = profile("same-fingerprint")
+        saveProfiles(node)
+        val original = NetworkSnapshot(true, "Wi-Fi", "wifi:same", networkHandle = 10L)
+        val mode = AtomicReference(VpnMode(true, false))
+        val tm = createManager(networkSnapshotProvider = { original })
+        val attempt = connectAndVerify(tm, listOf(node), readMode = mode::get)
+        assertEquals(false, tm.telemetry.value.lockdownEnabled)
+        mode.set(VpnMode(true, true))
+        enqueueCheck()
+        server.enqueue(MockResponse().setBody("ip=198.51.100.18\nloc=DE\n"))
+        tm.onNetworkSnapshotForTest(original.copy(networkHandle = 11L))
+        val reverified = withTimeout(5_000) { tm.telemetry.first { it.exitIp == "198.51.100.18" } }
+        assertEquals(VerificationState.VERIFIED, reverified.verificationState)
+        assertEquals(true, reverified.lockdownEnabled)
+        assertEquals("wifi:same", reverified.networkFingerprint)
+        assertEquals(attempt, tm.currentAttemptId())
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun countrySwitchKeepsConnectedTunnelWhenTheTargetDisappearsBeforeCommit() = runBlocking {
+        val us = profile("connected-us", "US")
+        val de = profile("about-to-disappear")
+        saveProfiles(us, de)
+        repository.setSelectedCountry("US")
+        val tm = createManager(geoIpLookup = { "US" })
+        val attempt = connectAndVerify(tm, listOf(us), "US")
+        assertTrue(repository.getAllProfiles().any { it.id == de.id })
+        val deleting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val refresh = async {
+            // Hold the library transaction as if a refresh were replacing the last DE candidate.
+            database.withTransaction {
+                deleting.complete(Unit)
+                release.await()
+                database.serverProfileDao().deleteById(de.id)
+            }
+        }
+        try {
+            withTimeout(5_000) { deleting.await() }
+            val switch = async(start = CoroutineStart.UNDISPATCHED) {
+                tm.switchCountryAndConnect("DE", tm.currentRequestId())
+            }
+            assertFalse(switch.isCompleted)
+            release.complete(Unit)
+            withTimeout(5_000) { refresh.await() }
+            assertTrue(withTimeout(5_000) { switch.await() } is
+                com.example.core.AutomaticServerSelector.SelectionPlan.NoServersForCountry)
+            assertEquals("US", repository.getSettings().selectedCountryCode)
+            assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
+            assertEquals(us.id, tm.telemetry.value.activeNode?.id)
+            assertEquals(attempt, tm.currentAttemptId())
+            assertTrue(serviceStarts.tryReceive().isFailure)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun disconnectWaitsForItsServiceAcknowledgmentAndLateStopDoesNotReplaceNewAttempt() = runBlocking {
+        val node = profile("acknowledged-stop")
+        saveProfiles(node)
+        val stops = Channel<Long>(Channel.UNLIMITED)
+        val tm = createManager(serviceContext = object : ContextWrapper(context) {
+            override fun startService(service: Intent): ComponentName? = super.startService(service).also {
+                if (service.action == LuxyVpnService.ACTION_STOP) {
+                    stops.trySend(service.getLongExtra(LuxyVpnService.EXTRA_ATTEMPT_ID, -1)).getOrThrow()
+                }
+            }
+        })
+        connectAndVerify(tm, listOf(node))
+        val service = Robolectric.buildService(LuxyVpnService::class.java).get()
+        tm.onServiceCreated(service)
+        try {
+            val first = async { tm.disconnectAndAwait("test the service acknowledgment") }
+            val cutoff = withTimeout(5_000) { stops.receive() }
+            assertEquals(ConnectionState.DISCONNECTING, tm.telemetry.value.connectionState)
+            tm.onServiceStopped(cutoff - 1, true)
+            assertFalse(first.isCompleted)
+            tm.onServiceStopped(cutoff, true)
+            assertTrue(withTimeout(5_000) { first.await() })
+            assertEquals(ConnectionState.DISCONNECTED, tm.telemetry.value.connectionState)
+            assertNull(tm.telemetry.value.lockdownEnabled)
+            assertEquals("offline", tm.telemetry.value.networkFingerprint)
+
+            connectAndVerify(tm, listOf(node))
+            val oldStop = async { tm.disconnectAndAwait("stop immediately before restart") }
+            val oldCutoff = withTimeout(5_000) { stops.receive() }
+            tm.connectCandidates(listOf(node))
+            val next = awaitServiceStart(tm)
+            tm.onServiceStopped(oldCutoff, true)
+            assertTrue(withTimeout(5_000) { oldStop.await() })
+            assertEquals(next, tm.currentAttemptId())
+            assertEquals(ConnectionState.CONNECTING, tm.telemetry.value.connectionState)
+        } finally {
+            tm.onServiceDestroyed(-1, instance = service)
+        }
     }
 
     @Test
@@ -224,7 +370,8 @@ class TunnelReliabilityAndReconnectTest {
         tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Cellular", "cellular:return"))
         awaitUntil {
             tm.telemetry.value.connectionState == ConnectionState.CONNECTED &&
-                tm.telemetry.value.networkFingerprint == "cellular:return"
+                tm.telemetry.value.networkFingerprint == "cellular:return" &&
+                tm.telemetry.value.verificationState == VerificationState.VERIFIED
         }
 
         enqueueCheck()
@@ -248,7 +395,10 @@ class TunnelReliabilityAndReconnectTest {
         enqueueCheck()
         enqueueExit()
         tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Cellular", "cellular:one"))
-        awaitUntil { tm.telemetry.value.networkFingerprint == "cellular:one" }
+        awaitUntil {
+            tm.telemetry.value.networkFingerprint == "cellular:one" &&
+                tm.telemetry.value.verificationState == VerificationState.VERIFIED
+        }
         assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
         assertEquals(initialAttempt, tm.currentAttemptId())
         assertEquals(first.id, tm.telemetry.value.activeNode?.id)
@@ -283,7 +433,8 @@ class TunnelReliabilityAndReconnectTest {
         tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Wi-Fi", "wifi:latest"))
         awaitUntil {
             val state = tm.telemetry.value
-            state.connectionState != ConnectionState.CONNECTED || state.networkFingerprint == "wifi:latest"
+            state.connectionState != ConnectionState.CONNECTED ||
+                (state.networkFingerprint == "wifi:latest" && state.verificationState == VerificationState.VERIFIED)
         }
         val telemetry = tm.telemetry.value
         assertEquals(
@@ -342,7 +493,7 @@ class TunnelReliabilityAndReconnectTest {
         assertEquals(explicitAttempt, tm.currentAttemptId())
         assertEquals(second.id, tm.telemetry.value.activeNode?.id)
         assertEquals(ConnectionState.CONNECTING, tm.telemetry.value.connectionState)
-        tm.disconnectAndAwait("cancel new connection")
+        assertTrue(tm.disconnectAndAwait("cancel new connection"))
     }
 
     @Test
@@ -482,6 +633,7 @@ class TunnelReliabilityAndReconnectTest {
         saveProfiles(first, failed)
         val starts = Channel<Long>(Channel.UNLIMITED)
         val dnsAnswers = Channel<Boolean>(Channel.UNLIMITED)
+        val dnsEntered = Channel<Unit>(Channel.UNLIMITED)
         val serviceContext = object : ContextWrapper(context) {
             override fun startForegroundService(service: Intent): ComponentName? {
                 val component = super.startForegroundService(service)
@@ -491,7 +643,10 @@ class TunnelReliabilityAndReconnectTest {
                 return component
             }
         }
-        val tm = createManager(dnsProbe = { dnsAnswers.receive() }, serviceContext = serviceContext)
+        val tm = createManager(dnsProbe = {
+            dnsEntered.send(Unit)
+            dnsAnswers.receive()
+        }, serviceContext = serviceContext)
 
         suspend fun awaitStart(phase: String, profileId: String): Long {
             val attempt = withTimeoutOrNull(5_000L) { starts.receive() }
@@ -522,28 +677,30 @@ class TunnelReliabilityAndReconnectTest {
         enqueueExit()
         tm.connectCandidates(listOf(first), "DE")
         val attempt = awaitStart("verified startup", first.id)
-        tm.onTunnelEstablished(attempt, alwaysOn = true, lockdown = true)
+        tm.onTunnelEstablished(attempt) { VpnMode(alwaysOnEnabled = true, lockdownEnabled = true) }
+        withTimeout(5_000) { dnsEntered.receive() }
         assertEquals("initial check before DNS completes", VerificationState.CHECKING, tm.telemetry.value.verificationState)
         dnsAnswers.send(true)
         val verified = awaitVerification("successful verification", VerificationState.VERIFIED, ConnectionState.CONNECTED)
-        assertTrue("verified: reachable", verified.connectivityVerified)
+        assertTrue("verified: reachable", verified.socksReachable)
         assertTrue("verified: exit country", verified.exitVerified)
-        assertTrue("verified: DNS", verified.dnsLeakProtected)
-        assertTrue("verified: IPv6", verified.ipv6LeakProtected)
-        assertTrue("verified: platform posture", verified.vpnPostureAvailable)
-        assertTrue("verified: Always-on", verified.alwaysOnEnabled)
-        assertTrue("verified: Lockdown", verified.lockdownEnabled)
+        assertTrue("verified: SOCKS DNS", verified.proxiedDnsResolved)
+        assertEquals("verified: IPv4 and IPv6 routes", true, verified.dualStackRoutesPresent)
+        assertEquals("verified: VPN DNS", true, verified.vpnDnsOnly)
+        assertEquals("verified: Always-on", true, verified.alwaysOnEnabled)
+        assertEquals("verified: Lockdown", true, verified.lockdownEnabled)
 
         enqueueCheck()
         enqueueExit()
         tm.retryVerification()
+        withTimeout(5_000) { dnsEntered.receive() }
         assertEquals("retry before DNS completes", VerificationState.CHECKING, tm.telemetry.value.verificationState)
         dnsAnswers.send(false)
         val partial = awaitVerification("retry with failed DNS", VerificationState.PARTIAL, ConnectionState.CONNECTED)
-        assertTrue("partial: reachable", partial.connectivityVerified)
+        assertTrue("partial: reachable", partial.socksReachable)
         assertTrue("partial: exit country", partial.exitVerified)
-        assertFalse("partial: DNS", partial.dnsLeakProtected)
-        assertTrue("partial: IPv6", partial.ipv6LeakProtected)
+        assertFalse("partial: SOCKS DNS", partial.proxiedDnsResolved)
+        assertEquals("partial: IPv4 and IPv6 routes", true, partial.dualStackRoutesPresent)
 
         tm.disconnectAndAwait("switch test profile")
         enqueueCheck(code = 500)
@@ -552,7 +709,7 @@ class TunnelReliabilityAndReconnectTest {
         assertTrue("failed startup: new service attempt", failedAttempt > attempt)
         tm.onTunnelEstablished(failedAttempt)
         val failure = awaitVerification("HTTP connectivity failure", VerificationState.FAILED, ConnectionState.ERROR)
-        assertFalse("failed: reachable", failure.connectivityVerified)
+        assertFalse("failed: reachable", failure.socksReachable)
         assertEquals("failed: error category", ErrorCategory.UNKNOWN, failure.lastErrorCategory)
     }
 
@@ -565,17 +722,14 @@ class TunnelReliabilityAndReconnectTest {
         enqueueCheck()
         enqueueExit(country = null)
         tm.connectCandidates(listOf(node), selectedCountryCode = "DE")
-        awaitUntil {
-            tm.currentAttemptId() > 0L && tm.telemetry.value.activeNode?.id == node.id
-        }
-        tm.onTunnelEstablished(tm.currentAttemptId())
+        tm.onTunnelEstablished(awaitServiceStart(tm))
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
 
         val telemetry = tm.telemetry.value
         val saved = repository.getAllProfiles().first { it.id == node.id }
         assertEquals(ConnectionState.CONNECTED, telemetry.connectionState)
         assertEquals(VerificationState.INCONCLUSIVE, telemetry.verificationState)
-        assertTrue(telemetry.connectivityVerified)
+        assertTrue(telemetry.socksReachable)
         assertFalse(telemetry.exitVerified)
         assertEquals(node.consecutiveFailures, saved.consecutiveFailures)
         assertNull(telemetry.lastError)
@@ -607,7 +761,7 @@ class TunnelReliabilityAndReconnectTest {
         val telemetry = tm.telemetry.value
         val saved = repository.getAllProfiles().first { it.id == node.id }
         assertEquals(ConnectionState.CONNECTED, telemetry.connectionState)
-        assertTrue(telemetry.connectivityVerified)
+        assertTrue(telemetry.socksReachable)
         assertFalse(telemetry.exitVerified)
         assertEquals(ErrorCategory.NONE, telemetry.lastErrorCategory)
         assertNull(telemetry.lastError)
@@ -626,16 +780,13 @@ class TunnelReliabilityAndReconnectTest {
         )
         enqueueCheck(code = 500)
         tm.connectCandidates(listOf(node))
-        awaitUntil { tm.currentAttemptId() > 0L }
-        val attempt = tm.currentAttemptId()
-        tm.onNetworkSnapshotForTest(NetworkSnapshot(false, "None", "offline"))
-        delay(50L)
+        val attempt = awaitServiceStart(tm)
         tm.onTunnelEstablished(attempt)
 
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.RECONNECTING }
         assertEquals("Waiting for network to reconnect…", tm.telemetry.value.lastError)
         assertNotEquals(VerificationState.VERIFIED, tm.telemetry.value.verificationState)
-        assertFalse(tm.telemetry.value.connectivityVerified)
+        assertFalse(tm.telemetry.value.socksReachable)
     }
 
     @Test
@@ -675,10 +826,7 @@ class TunnelReliabilityAndReconnectTest {
         enqueueCheck()
         enqueueExit("NL")
         tm.connectCandidates(listOf(wrong, next), selectedCountryCode = "DE")
-        awaitUntil {
-            tm.currentAttemptId() > 0L && tm.telemetry.value.activeNode?.id == wrong.id
-        }
-        val wrongAttempt = tm.currentAttemptId()
+        val wrongAttempt = awaitServiceStart(tm)
         tm.onTunnelEstablished(wrongAttempt)
 
         awaitUntil {
@@ -759,11 +907,11 @@ class TunnelReliabilityAndReconnectTest {
         connectAndVerify(tm, listOf(node), selectedCountryCode = "DE")
 
         assertEquals(VerificationState.PARTIAL, tm.telemetry.value.verificationState)
-        assertTrue(tm.telemetry.value.connectivityVerified)
+        assertTrue(tm.telemetry.value.socksReachable)
         assertTrue(tm.telemetry.value.exitVerified)
-        assertFalse(tm.telemetry.value.vpnPostureAvailable)
-        assertFalse(tm.telemetry.value.dnsLeakProtected)
-        assertFalse(tm.telemetry.value.ipv6LeakProtected)
+        assertTrue(tm.telemetry.value.proxiedDnsResolved)
+        assertNull(tm.telemetry.value.vpnDnsOnly)
+        assertNull(tm.telemetry.value.dualStackRoutesPresent)
     }
 
 
@@ -839,6 +987,6 @@ class TunnelReliabilityAndReconnectTest {
         }
         assertTrue(tm.telemetry.value.sessionDurationMs >= 10_000L)
         assertTrue(tm.telemetry.value.rxBytesPerSec in 1L..999L)
-        tm.disconnectAndAwait("background sampling test")
+        assertTrue(tm.disconnectAndAwait("background sampling test"))
     }
 }

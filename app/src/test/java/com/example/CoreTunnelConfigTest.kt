@@ -5,6 +5,7 @@ import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
 import com.example.data.model.StabilitySettings
 import com.example.xraycore.BuiltInNetworkDefaults
+import com.example.xraycore.VerificationEndpoint
 import com.example.xraycore.XrayConfigCompiler
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -37,7 +38,7 @@ class CoreTunnelConfigTest {
     @Test
     fun configUsesTheFixedBaselineMtuRegardlessOfFormerSettings() {
         val settings = StabilitySettings(mtu = 1360)
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), settings, emptyList()))
+        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), settings, emptyList(), configTestEndpoint))
         assertTrue("built-in DNS policy must be compiled into the core config", json.has("dns"))
 
         val inbounds = json.getJSONArray("inbounds")
@@ -50,6 +51,32 @@ class CoreTunnelConfigTest {
             .map { inbounds.getJSONObject(it) }
             .first { it.getString("protocol") == "tun" }
         assertEquals(1400, tun.getJSONObject("settings").getInt("MTU"))
+    }
+
+    @Test
+    fun tunnelAndProbeCompileOnlyTheSuppliedAuthenticatedLoopbackListener() {
+        val first = VerificationEndpoint(24111, "first-user", "first-password")
+        val second = VerificationEndpoint(24112, "second-user", "second-password")
+        val tunnel = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), first))
+        val probe = JSONObject(XrayConfigCompiler.compileProbeConfig(node(), second))
+        val inboundless = JSONObject(XrayConfigCompiler.compileProbeConfig(node()))
+        for ((listener, endpoint) in listOf(
+            tunnel.getJSONArray("inbounds").getJSONObject(1) to first,
+            probe.getJSONArray("inbounds").getJSONObject(0) to second
+        )) {
+            assertEquals("socks", listener.getString("protocol"))
+            assertEquals("127.0.0.1", listener.getString("listen"))
+            assertEquals(endpoint.port, listener.getInt("port"))
+            val settings = listener.getJSONObject("settings")
+            assertEquals("password", settings.getString("auth"))
+            assertFalse(settings.getBoolean("udp"))
+            val accounts = settings.getJSONArray("accounts")
+            assertEquals(1, accounts.length())
+            assertEquals(endpoint.username, accounts.getJSONObject(0).getString("user"))
+            assertEquals(endpoint.password, accounts.getJSONObject(0).getString("pass"))
+        }
+        assertEquals(1, probe.getJSONArray("inbounds").length())
+        assertEquals(0, inboundless.getJSONArray("inbounds").length())
     }
 
     @Test
@@ -74,7 +101,7 @@ class CoreTunnelConfigTest {
 
     @Test
     fun configEnablesOnlyOutboundTrafficStatistics() {
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList()))
+        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), configTestEndpoint))
         assertTrue(json.has("stats"))
         assertTrue(json.getJSONObject("stats").length() == 0)
         val policy = json.getJSONObject("policy")
@@ -90,7 +117,7 @@ class CoreTunnelConfigTest {
 
     @Test
     fun unmatchedTrafficDefaultsToTheProxyWithoutRedundantRoutingDnsLookups() {
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList()))
+        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), configTestEndpoint))
 
         assertEquals("proxy-out", json.getJSONArray("outbounds").getJSONObject(0).getString("tag"))
         val routing = json.getJSONObject("routing")

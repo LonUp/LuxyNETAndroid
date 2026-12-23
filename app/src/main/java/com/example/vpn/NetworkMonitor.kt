@@ -24,8 +24,15 @@ import kotlinx.coroutines.launch
 internal data class NetworkSnapshot(
     val available: Boolean,
     val transport: String,
-    val fingerprint: String
-)
+    val fingerprint: String,
+    val networkHandle: Long? = null
+) {
+    companion object {
+        val OFFLINE = NetworkSnapshot(false, "None", "offline")
+    }
+}
+
+internal data class NetworkRoute(val snapshot: NetworkSnapshot, val generation: Long)
 
 /** Monitors the default route and debounces the burst of callbacks emitted during handoffs. */
 internal class NetworkMonitor(
@@ -36,14 +43,18 @@ internal class NetworkMonitor(
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val _snapshots = MutableStateFlow(NetworkSnapshot(false, "None", "offline"))
-    val snapshots: StateFlow<NetworkSnapshot> = _snapshots.asStateFlow()
-    fun currentSnapshot(): NetworkSnapshot = _snapshots.value
+    private val _routes = MutableStateFlow(NetworkRoute(NetworkSnapshot.OFFLINE, 0))
+    val routes: StateFlow<NetworkRoute> = _routes.asStateFlow()
 
+    @Synchronized
+    fun sample(): NetworkRoute {
+        if (snapshotProvider == null) publishSnapshot(readPlatformSnapshot())
+        return _routes.value
+    }
 
-    private var callback: ConnectivityManager.NetworkCallback? = null
+    private val callbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private var receiverRegistered = false
-    private var started = false
+    @Volatile private var started = false
     private var pendingUpdate: Job? = null
 
     @Synchronized
@@ -56,20 +67,39 @@ internal class NetworkMonitor(
         }
         val manager = connectivityManager ?: return
 
-        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        val defaultCallback = networkCallback()
+        val physicalCallback = networkCallback()
+        runCatching { manager.registerDefaultNetworkCallback(defaultCallback) }
+            .onSuccess { callbacks += defaultCallback }
+        runCatching {
+            manager.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                physicalCallback
+            )
+        }.onSuccess { callbacks += physicalCallback }
+        if (callbacks.isEmpty()) registerBroadcastFallback()
+        publishSnapshot(readSnapshot())
+    }
+
+    private fun networkCallback(): ConnectivityManager.NetworkCallback =
+        object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = scheduleSnapshot()
-            override fun onLost(network: Network) = scheduleSnapshot()
+            override fun onLost(network: Network) {
+                synchronized(this@NetworkMonitor) {
+                    if (started && routes.value.snapshot.networkHandle == network.networkHandle) {
+                        // Preserve the generation change even if callbacks settle back to a
+                        // snapshot with the same ranking fingerprint.
+                        publishSnapshot(readPlatformSnapshot(exclude = network))
+                    }
+                }
+                scheduleSnapshot()
+            }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scheduleSnapshot()
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) = scheduleSnapshot()
         }
-
-        val registered = runCatching {
-            manager.registerDefaultNetworkCallback(networkCallback)
-            true
-        }.getOrDefault(false)
-        if (registered) callback = networkCallback else registerFallback(manager, networkCallback)
-        publishSnapshot(readSnapshot())
-    }
 
     @Synchronized
     fun stop() {
@@ -77,8 +107,8 @@ internal class NetworkMonitor(
         started = false
         pendingUpdate?.cancel()
         pendingUpdate = null
-        callback?.let { current -> runCatching { connectivityManager?.unregisterNetworkCallback(current) } }
-        callback = null
+        callbacks.forEach { current -> runCatching { connectivityManager?.unregisterNetworkCallback(current) } }
+        callbacks.clear()
         if (receiverRegistered) {
             runCatching { context.unregisterReceiver(connectivityReceiver) }
             receiverRegistered = false
@@ -87,28 +117,19 @@ internal class NetworkMonitor(
     }
 
     /** Internal seam for deterministic lifecycle tests and the callback fallback. */
+    @Synchronized
     internal fun publishSnapshot(snapshot: NetworkSnapshot) {
-        if (_snapshots.value != snapshot) _snapshots.value = snapshot
+        val previous = _routes.value
+        if (previous.snapshot != snapshot) _routes.value = NetworkRoute(snapshot, previous.generation + 1)
     }
 
-    private fun registerFallback(manager: ConnectivityManager, networkCallback: ConnectivityManager.NetworkCallback) {
-        val registered = runCatching {
-            manager.registerNetworkCallback(
-                NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
-                networkCallback
-            )
-            true
-        }.getOrDefault(false)
-        if (registered) {
-            callback = networkCallback
-            return
-        }
+    @Suppress("DEPRECATION")
+    private fun registerBroadcastFallback() {
         receiverRegistered = runCatching {
             val filter = IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.registerReceiver(connectivityReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
-                @Suppress("DEPRECATION")
                 context.registerReceiver(connectivityReceiver, filter)
             }
             true
@@ -122,31 +143,39 @@ internal class NetworkMonitor(
     @Synchronized
     private fun scheduleSnapshot() {
         if (!started) return
+        // Capture observable route changes immediately, then resample once the callback burst ends.
+        val observed = readSnapshot()
+        if (observed.available) publishSnapshot(observed)
         pendingUpdate?.cancel()
         pendingUpdate = scope.launch {
             delay(debounceMs)
-            if (started) publishSnapshot(readSnapshot())
+            synchronized(this@NetworkMonitor) {
+                if (started) publishSnapshot(readSnapshot())
+            }
         }
     }
 
     private fun readSnapshot(): NetworkSnapshot =
         snapshotProvider?.invoke() ?: readPlatformSnapshot()
 
-    private fun readPlatformSnapshot(): NetworkSnapshot = runCatching {
-        val manager = connectivityManager ?: return@runCatching NetworkSnapshot(false, "None", "offline")
-        val network = NetworkFingerprintProvider.activePhysicalNetwork(manager)
-            ?: return@runCatching NetworkSnapshot(false, "None", "offline")
+    private fun readPlatformSnapshot(exclude: Network? = null): NetworkSnapshot = runCatching {
+        val manager = connectivityManager ?: return@runCatching NetworkSnapshot.OFFLINE
+        val network = NetworkFingerprintProvider.activePhysicalNetwork(manager, exclude)
+            ?: return@runCatching NetworkSnapshot.OFFLINE
         val capabilities = manager.getNetworkCapabilities(network)
-            ?: return@runCatching NetworkSnapshot(false, "None", "offline")
+            ?: return@runCatching NetworkSnapshot.OFFLINE
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@runCatching NetworkSnapshot.OFFLINE
         val transport = when {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
             else -> "Other"
         }
-        NetworkSnapshot(true, transport, NetworkFingerprintProvider.current(context))
-    }.getOrDefault(NetworkSnapshot(false, "None", "offline"))
+        NetworkSnapshot(
+            true, transport, NetworkFingerprintProvider.fingerprint(manager, network, capabilities),
+            network.networkHandle
+        )
+    }.getOrDefault(NetworkSnapshot.OFFLINE)
 
     companion object {
         private const val DEFAULT_DEBOUNCE_MS = 250L

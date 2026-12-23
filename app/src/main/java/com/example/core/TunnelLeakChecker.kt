@@ -6,15 +6,10 @@ import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.os.Build
 import com.example.xraycore.BuiltInNetworkDefaults
-import com.example.xraycore.SocksProxiedDns
-import com.example.xraycore.TunnelConnectivityCheck
+import com.example.xraycore.VerificationTransport
 import java.net.Inet4Address
 import java.net.Inet6Address
-import java.net.InetSocketAddress
-import java.net.Proxy
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class VpnPosture(
@@ -77,47 +72,37 @@ object VpnPostureInspector {
 
 }
 
-data class LeakCheckResult(
-    val dnsVerified: Boolean,
-    val ipv6Routed: Boolean,
+internal data class VpnMode(
     val alwaysOnEnabled: Boolean,
-    val lockdownEnabled: Boolean,
+    val lockdownEnabled: Boolean
+)
+
+internal data class LeakCheckResult(
+    val proxiedDnsResolved: Boolean,
+    val vpnDnsOnly: Boolean?,
+    val dualStackRoutesPresent: Boolean?,
     val detail: String
 )
 
 /** Reports observed tunnel and platform posture; it does not infer system-wide protection from IP checks. */
-class TunnelLeakChecker(
-    private val proxy: Proxy = Proxy(
-        Proxy.Type.SOCKS,
-        InetSocketAddress("127.0.0.1", TunnelConnectivityCheck.SOCKS_PORT)
-    ),
+internal class TunnelLeakChecker(
     private val dnsProbeHost: String = "cloudflare.com",
     private val timeoutMs: Long = 3_000L,
     private val dnsProbe: (suspend () -> Boolean)? = null
 ) {
-    suspend fun check(
-        hasIpv6TunRoute: Boolean,
-        hasVpnDnsOnly: Boolean,
-        alwaysOnEnabled: Boolean,
-        lockdownEnabled: Boolean
-    ): LeakCheckResult = checkObserved(
-        posture = VpnPosture(hasIpv6TunRoute, hasVpnDnsOnly),
-        alwaysOnEnabled = alwaysOnEnabled,
-        lockdownEnabled = lockdownEnabled
-    )
-
     suspend fun checkObserved(
+        transport: VerificationTransport,
         posture: VpnPosture?,
-        alwaysOnEnabled: Boolean,
-        lockdownEnabled: Boolean
+        mode: VpnMode?,
+        proxiedDnsResolved: Boolean
     ): LeakCheckResult {
-        val dnsResolutionSucceeded = try {
+        val dnsResolutionSucceeded = proxiedDnsResolved || try {
             withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
-                dnsProbe?.invoke() ?: withContext(Dispatchers.IO) {
-                    SocksProxiedDns(
-                        proxy,
+                dnsProbe?.invoke() ?: dnsWorkers.await {
+                    transport.resolve(
+                        dnsProbeHost,
                         timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-                    ).lookup(dnsProbeHost).isNotEmpty()
+                    )
                 }
             } ?: false
         } catch (cancelled: CancellationException) {
@@ -125,28 +110,37 @@ class TunnelLeakChecker(
         } catch (_: Exception) {
             false
         }
-        val dnsVerified = posture?.hasVpnDnsOnly == true && dnsResolutionSucceeded
-        val ipv6Routed = posture?.hasIpv6TunRoute == true
         val details = buildList {
-            add(if (dnsVerified) "DNS resolution succeeded with VPN DNS-only posture." else
-                "DNS resolution and VPN DNS-only posture were not both verified.")
+            add(if (dnsResolutionSucceeded) "The verification client resolved a name through SOCKS." else
+                "The verification client did not confirm DNS resolution through SOCKS.")
             when {
                 posture == null -> add("VPN platform posture is unavailable.")
-                posture.hasIpv6TunRoute -> add("An IPv6 default route is present on the VPN interface.")
-                else -> add("No IPv6 default route is present on the VPN interface.")
+                else -> {
+                    add(if (posture.hasVpnDnsOnly) "Android reports only the configured VPN DNS." else
+                        "Android did not report VPN-only DNS.")
+                    add(if (posture.hasIpv6TunRoute) "Android reports IPv4 and IPv6 VPN default routes." else
+                        "Android did not report both VPN default routes.")
+                }
             }
             add("Route presence does not verify that all IPv6 traffic is tunneled or blocked.")
             add("Local and direct traffic policy is not checked.")
-            add(if (alwaysOnEnabled) "Always-on VPN is enabled." else "Always-on VPN is disabled.")
-            add(if (lockdownEnabled) "VPN lockdown is enabled." else "VPN lockdown is disabled.")
+            if (mode == null) {
+                add("Always-on and lockdown settings are unavailable.")
+            } else {
+                add(if (mode.alwaysOnEnabled) "Always-on VPN is enabled." else "Always-on VPN is disabled.")
+                add(if (mode.lockdownEnabled) "VPN lockdown is enabled." else "VPN lockdown is disabled.")
+            }
             add("This check does not assert system-wide leak protection.")
         }
         return LeakCheckResult(
-            dnsVerified = dnsVerified,
-            ipv6Routed = ipv6Routed,
-            alwaysOnEnabled = alwaysOnEnabled,
-            lockdownEnabled = lockdownEnabled,
+            proxiedDnsResolved = dnsResolutionSucceeded,
+            vpnDnsOnly = posture?.hasVpnDnsOnly,
+            dualStackRoutesPresent = posture?.hasIpv6TunRoute,
             detail = details.joinToString(" ")
         )
+    }
+
+    private companion object {
+        val dnsWorkers = BlockingTasks("luxy-socks-dns", workers = 2, queueCapacity = 8)
     }
 }

@@ -149,8 +149,12 @@ class LuxyVpnCoreTests {
         )
         val rules = GeoRulesEngine.buildManagedGeoRules(settings, emptyList())
         assertTrue(rules.isNotEmpty())
-        val compiled = XrayConfigCompiler.compileXrayConfigObject(sampleVlessNode(), settings, rules)
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(sampleVlessNode(), StabilitySettings(), emptyList())
+        val compiled = XrayConfigCompiler.compileXrayConfigObject(
+            sampleVlessNode(), settings, rules, verificationEndpoint = configTestEndpoint
+        )
+        val baseline = XrayConfigCompiler.compileXrayConfigObject(
+            sampleVlessNode(), StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+        )
         assertEquals(baseline.toString(), compiled.toString())
     }
 

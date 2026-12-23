@@ -70,29 +70,29 @@ data class TunnelTelemetry(
     val rxBytesPerSec: Long = 0L,
     val txBytesPerSec: Long = 0L,
     val activeLatencyMs: Int = -1,
-    val networkTransport: String = "Wi-Fi",
+    val networkTransport: String = "None",
     val isFailoverInProgress: Boolean = false,
     val lastError: String? = null,
     val activeAdaptiveStage: Int = 0,
     val adaptiveStageLabel: String = "Stage 0 • Baseline",
-    val networkFingerprint: String = "wifi:default",
-    val isAdaptingRoute: Boolean = false
-    ,
+    val networkFingerprint: String = "offline",
+    val isAdaptingRoute: Boolean = false,
     val exitIp: String? = null,
     val exitCountryCode: String? = null,
     val exitCountryConfidence: CountryConfidence = CountryConfidence.UNKNOWN,
-    val connectivityVerified: Boolean = false,
+    /** A probe reached an HTTPS endpoint through this attempt's authenticated SOCKS inbound. */
+    val socksReachable: Boolean = false,
     val exitVerified: Boolean = false,
-    val dnsLeakProtected: Boolean = false,
-    val ipv6LeakProtected: Boolean = false,
-    val alwaysOnEnabled: Boolean = false,
-    val lockdownEnabled: Boolean = false,
+    val proxiedDnsResolved: Boolean = false,
+    val vpnDnsOnly: Boolean? = null,
+    val dualStackRoutesPresent: Boolean? = null,
+    val alwaysOnEnabled: Boolean? = null,
+    val lockdownEnabled: Boolean? = null,
     val verificationState: VerificationState = VerificationState.IDLE,
     val lastErrorCategory: ErrorCategory = ErrorCategory.NONE,
     val lastErrorTechnicalDetail: String? = null,
     val reconnectAttempt: Int = 0,
-    val maxReconnectAttempts: Int = 0,
-    val vpnPostureAvailable: Boolean = false
+    val maxReconnectAttempts: Int = 0
 )
 
 data class StabilitySettings(

@@ -16,6 +16,7 @@ import com.example.data.model.ErrorCategory
 import com.example.data.model.HealthStatus
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
+import com.example.directVerificationTransport
 import com.example.xraycore.TunnelConnectivityCheck
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -24,12 +25,12 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.net.Proxy
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -76,12 +77,6 @@ class TunnelManagerExitVerificationTest {
         }
         throw AssertionError("Condition not met within ${timeoutMs}ms")
     }
-    private suspend fun publishOnline(tm: TunnelManager) {
-        tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Wi-Fi", "wifi:test"))
-        delay(50)
-    }
-
-
     @Test
     fun selectedCountryRejectsWrongExitButKeepsInconclusiveAndMatchingExits() = runBlocking {
         val geoDb = GeoIpDatabase.fromCidrs(
@@ -102,13 +97,11 @@ class TunnelManagerExitVerificationTest {
 
         val check = TunnelConnectivityCheck(
             endpoints = listOf(server.url("/generate_204").toString()),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         )
         val verifier = ExitCountryVerifier(
             endpoints = listOf(server.url("/trace").toString()),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L,
             geoIpLookup = { ip -> geoDb.lookupCountry(ip) }
@@ -118,11 +111,11 @@ class TunnelManagerExitVerificationTest {
             repository = repository,
             connectivityCheck = check,
             exitCountryVerifier = verifier,
-            networkFingerprintProvider = { "wifi:test" },
             networkMonitorFactory = { app ->
                 NetworkMonitor(app, snapshotProvider = { NetworkSnapshot(true, "Wi-Fi", "wifi:test") })
             },
-            vpnPostureProvider = { VpnPosture(hasIpv6TunRoute = true, hasVpnDnsOnly = true) }
+            vpnPostureProvider = { VpnPosture(hasIpv6TunRoute = true, hasVpnDnsOnly = true) },
+            verificationTransport = { directVerificationTransport() }
         )
 
         val c1 = node("c1", "🇩🇪 Fake DE", "DE", CountryConfidence.ESTIMATED)
@@ -132,7 +125,6 @@ class TunnelManagerExitVerificationTest {
 
         tm.connectCandidates(listOf(c1, c2, c3), selectedCountryCode = "DE")
         awaitUntil { tm.telemetry.value.activeNode?.id == "c1" && tm.currentAttemptId() > 0L }
-        publishOnline(tm)
         val a1 = tm.currentAttemptId()
         tm.onTunnelEstablished(a1)
 
@@ -140,7 +132,6 @@ class TunnelManagerExitVerificationTest {
         awaitUntil { tm.telemetry.value.activeNode?.id == "c2" && tm.currentAttemptId() > a1 }
         assertNotEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
         val a2 = tm.currentAttemptId()
-        publishOnline(tm)
         tm.onTunnelEstablished(a2)
 
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
@@ -170,7 +161,7 @@ class TunnelManagerExitVerificationTest {
         assertEquals(CountryConfidence.VERIFIED.name, stored.getValue("c3").countryConfidence)
         assertEquals("198.51.100.9", stored.getValue("c3").exitIp)
 
-        tm.disconnectAndAwait("cleanup")
+        assertTrue(tm.disconnectAndAwait("cleanup"))
     }
 
     @Test
@@ -180,13 +171,11 @@ class TunnelManagerExitVerificationTest {
 
         val check = TunnelConnectivityCheck(
             endpoints = listOf(server.url("/generate_204").toString()),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         )
         val verifier = ExitCountryVerifier(
             endpoints = listOf(server.url("/trace").toString()),
-            proxy = Proxy.NO_PROXY,
             overallTimeoutMs = 2_000L,
             callTimeoutMs = 1_500L
         )
@@ -195,11 +184,11 @@ class TunnelManagerExitVerificationTest {
             repository = repository,
             connectivityCheck = check,
             exitCountryVerifier = verifier,
-            networkFingerprintProvider = { "wifi:test" },
             networkMonitorFactory = { app ->
                 NetworkMonitor(app, snapshotProvider = { NetworkSnapshot(true, "Wi-Fi", "wifi:test") })
             },
-            vpnPostureProvider = { VpnPosture(hasIpv6TunRoute = true, hasVpnDnsOnly = true) }
+            vpnPostureProvider = { VpnPosture(hasIpv6TunRoute = true, hasVpnDnsOnly = true) },
+            verificationTransport = { directVerificationTransport() }
         )
 
         val unknown = node("u1", "Unlabeled", null, CountryConfidence.UNKNOWN)
@@ -207,7 +196,6 @@ class TunnelManagerExitVerificationTest {
 
         tm.connectCandidates(listOf(unknown), selectedCountryCode = null)
         awaitUntil { tm.telemetry.value.activeNode?.id == "u1" && tm.currentAttemptId() > 0L }
-        publishOnline(tm)
         tm.onTunnelEstablished(tm.currentAttemptId())
 
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
@@ -215,6 +203,6 @@ class TunnelManagerExitVerificationTest {
         assertEquals(HealthStatus.WORKING.name, stored.healthStatus)
         assertEquals(CountryConfidence.UNKNOWN.name, stored.countryConfidence)
 
-        tm.disconnectAndAwait("cleanup")
+        assertTrue(tm.disconnectAndAwait("cleanup"))
     }
 }

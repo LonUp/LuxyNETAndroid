@@ -1,80 +1,34 @@
 package com.example.core
 
-import com.example.xraycore.SocksProxiedDns
-import com.example.xraycore.TunnelConnectivityCheck
+import com.example.xraycore.VerificationTransport
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.ConnectionPool
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.util.LinkedHashMap
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 /**
  * Stage 3 exit verification: determines the actual public exit IP and country strictly through
  * the proxy outbound (never direct device routing).
  */
-class ExitCountryVerifier(
+internal class ExitCountryVerifier(
     private val endpoints: List<String> = DEFAULT_ENDPOINTS,
-    proxy: Proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", TunnelConnectivityCheck.SOCKS_PORT)),
     private val overallTimeoutMs: Long = 4_500L,
-    callTimeoutMs: Long = 3_500L,
+    private val callTimeoutMs: Long = 3_500L,
     private val geoIpLookup: (String) -> String? = { null }
 ) {
     data class ExitVerificationResult(
         val exitIp: String?,
-        val countryCode: String?,
-        val verifiedAtMs: Long,
-        val fromCache: Boolean = false
+        val countryCode: String?
     )
 
-    private data class CacheEntry(val result: ExitVerificationResult, val expiresAtMs: Long)
-
-    private val cache = LinkedHashMap<String, CacheEntry>(MAX_CACHE_ENTRIES, 0.75f, true)
-
-    private val client = OkHttpClient.Builder()
-        .proxy(proxy)
-        .dns(SocksProxiedDns(proxy))
-        .connectTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .readTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
-        .build()
-
-    suspend fun verifyExit(): ExitVerificationResult? = verifyExit(cacheKey = null)
-
-    suspend fun verifyExit(
-        cacheKey: String?,
-        forceRefresh: Boolean = false,
-        shouldCache: (() -> Boolean)? = null
-    ): ExitVerificationResult? {
-        if (cacheKey != null && !forceRefresh) {
-            val cached = synchronized(cache) {
-                val entry = cache[cacheKey]
-                when {
-                    entry == null -> null
-                    entry.expiresAtMs > System.currentTimeMillis() -> entry.result.copy(fromCache = true)
-                    else -> {
-                        cache.remove(cacheKey)
-                        null
-                    }
-                }
-            }
-            if (cached != null) return cached
-        }
-
-        val verified = withTimeoutOrNull(overallTimeoutMs) {
+    suspend fun verifyExit(transport: VerificationTransport): ExitVerificationResult? {
+        val client = transport.client(callTimeoutMs)
+        return withTimeoutOrNull(overallTimeoutMs) {
             for (url in endpoints) {
                 val request = Request.Builder()
                     .url(url)
@@ -89,8 +43,7 @@ class ExitCountryVerifier(
                     if (ip != null || country != null) {
                         return@withTimeoutOrNull ExitVerificationResult(
                             exitIp = ip,
-                            countryCode = country,
-                            verifiedAtMs = System.currentTimeMillis()
+                            countryCode = country
                         )
                     }
                 }
@@ -98,23 +51,6 @@ class ExitCountryVerifier(
             null
         }
 
-        if (cacheKey != null && verified != null) {
-            synchronized(cache) {
-                if (shouldCache?.invoke() != false) {
-                    cache[cacheKey] = CacheEntry(verified, System.currentTimeMillis() + CACHE_TTL_MS)
-                    while (cache.size > MAX_CACHE_ENTRIES) {
-                        cache.remove(cache.entries.iterator().next().key)
-                    }
-                }
-            }
-        }
-        return verified
-    }
-
-    fun invalidateCache(cacheKey: String? = null) {
-        synchronized(cache) {
-            if (cacheKey == null) cache.clear() else cache.remove(cacheKey)
-        }
     }
 
     private suspend fun Call.fetchBodyOrNull(): String? = suspendCancellableCoroutine { continuation ->
@@ -184,8 +120,6 @@ class ExitCountryVerifier(
     }
 
     companion object {
-        private const val CACHE_TTL_MS = 5 * 60 * 1_000L
-        private const val MAX_CACHE_ENTRIES = 32
         private val DEFAULT_ENDPOINTS = listOf(
             "https://1.1.1.1/cdn-cgi/trace",
             "https://api.ipify.org",

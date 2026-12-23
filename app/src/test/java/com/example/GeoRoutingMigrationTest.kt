@@ -84,10 +84,13 @@ class GeoRoutingMigrationTest {
         val compiled = XrayConfigCompiler.compileXrayConfigObject(
             node = testNode(),
             settings = settings,
-            rules = allRules
+            rules = allRules,
+            verificationEndpoint = configTestEndpoint
         )
 
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(testNode(), StabilitySettings(), emptyList())
+        val baseline = XrayConfigCompiler.compileXrayConfigObject(
+            testNode(), StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+        )
         assertEquals(baseline.toString(), compiled.toString())
     }
 

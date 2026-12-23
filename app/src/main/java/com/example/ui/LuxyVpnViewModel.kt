@@ -12,12 +12,11 @@ import com.example.core.AutomaticServerSelector
 import com.example.core.BackupExport
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
-import com.example.core.ConfigurationHealthTracker
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
 import com.example.core.NetworkFingerprintProvider
 import com.example.core.ProbeBatchPolicy
-import com.example.core.ProbeOutcome
+import com.example.core.ProfileHealthObservation
 import com.example.core.ServerCountryResolver
 import com.example.core.SubscriptionRefreshScheduler
 import com.example.core.ServerProbe
@@ -363,50 +362,18 @@ class LuxyVpnViewModel internal constructor(
                 showNotice("Wait for the current operation to finish")
                 return@launch
             }
-            var disconnectedForSwitch = false
+            _isSelectingFastestServer.value = true
+            selectionJob = currentCoroutineContext()[Job]
             try {
-                val currentSettings = repository.getSettings()
-                val all = repository.getAllProfiles()
-                val subs = repository.getAllSubscriptions()
-                val netFp = NetworkFingerprintProvider.current(app)
-                val plan = AutomaticServerSelector.buildPlan(
-                    allProfiles = all,
-                    subscriptions = subs,
-                    manualConfigsEnabled = currentSettings.manualConfigsEnabledForConnection,
-                    selectedCountryCode = target,
-                    previousActiveId = currentSettings.activeProfileId,
-                    currentNetworkFingerprint = netFp
-                )
-                val candidates = when (plan) {
-                    is AutomaticServerSelector.SelectionPlan.Candidates -> plan.ordered
-                    else -> {
-                        showNotice(planFailureMessage(plan))
-                        return@launch
-                    }
+                when (val plan = tunnelManager.switchCountryAndConnect(target, tunnelManager.currentRequestId())) {
+                    null -> Unit
+                    is AutomaticServerSelector.SelectionPlan.Candidates -> _sourceChangePendingReconnect.value = false
+                    else -> showNotice(planFailureMessage(plan))
                 }
-                repository.setSelectedCountry(target)
-                val currentState = telemetry.value.connectionState
-                if (currentState != ConnectionState.DISCONNECTED && currentState != ConnectionState.ERROR) {
-                    tunnelManager.disconnectAndAwait("Switching location")
-                    disconnectedForSwitch = true
-                }
-                val postDisconnectSession = telemetry.value
-                _isSelectingFastestServer.value = true
-                selectionJob = currentCoroutineContext()[Job]
-                selectAndConnect(
-                    candidates = candidates,
-                    selectedCountry = target,
-                    startingSession = postDisconnectSession,
-                    failAsError = disconnectedForSwitch
-                )
             } catch (cancelled: CancellationException) {
-                if (disconnectedForSwitch) {
-                    showNotice("Server selection cancelled")
-                }
                 throw cancelled
             } catch (_: Exception) {
-                val msg = "Could not select a server. Try again"
-                if (disconnectedForSwitch) tunnelManager.failConnection(msg) else showNotice(msg)
+                showNotice("Could not select a server. Try again")
             } finally {
                 if (selectionJob == currentCoroutineContext()[Job]) {
                     selectionJob = null
@@ -469,8 +436,7 @@ class LuxyVpnViewModel internal constructor(
                 selectAndConnect(
                     candidates = candidates,
                     selectedCountry = selectedCountry,
-                    startingSession = startingSession,
-                    failAsError = false
+                    startingSession = startingSession
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -489,14 +455,12 @@ class LuxyVpnViewModel internal constructor(
     private suspend fun selectAndConnect(
         candidates: List<ServerProfileEntity>,
         selectedCountry: String?,
-        startingSession: TunnelTelemetry,
-        failAsError: Boolean
+        startingSession: TunnelTelemetry
     ) {
         currentCoroutineContext().ensureActive()
         val currentSettings = repository.getSettings()
         if (currentSettings.selectedCountryCode != selectedCountry) {
-            val msg = "Selected location changed. Try again"
-            if (failAsError) tunnelManager.failConnection(msg) else showNotice(msg)
+            showNotice("Selected location changed. Try again")
             return
         }
         val enabledSubIds = repository.getAllSubscriptions()
@@ -518,8 +482,7 @@ class LuxyVpnViewModel internal constructor(
             }
         }
         if (eligible.isEmpty()) {
-            val msg = "Server list changed. Try again"
-            if (failAsError) tunnelManager.failConnection(msg) else showNotice(msg)
+            showNotice("Server list changed. Try again")
             return
         }
         currentCoroutineContext().ensureActive()
@@ -808,7 +771,7 @@ class LuxyVpnViewModel internal constructor(
     }
 
     fun retestProfiles(ids: List<String>) {
-        // Cancellation may still be tearing down a native probe. Keep one batch at a time.
+        // Keep a single batch; the native lifecycle separately owns any draining controller.
         if (ids.isEmpty() || retestJob?.isCompleted == false) return
         retestJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             _isRetesting.value = true
@@ -817,12 +780,11 @@ class LuxyVpnViewModel internal constructor(
                 val idSet = ids.toHashSet()
                 val targets = repository.getAllProfiles().filter { it.id in idSet }
                 if (targets.isEmpty()) return@launch
-                val netFp = NetworkFingerprintProvider.current(app)
                 val nextIdx = AtomicInteger(0)
                 val total = targets.size
                 _retestProgress.value = 0 to total
                 val concurrency = minOf(4, total)
-                val outcomes = arrayOfNulls<ProbeOutcome>(total)
+                val outcomes = arrayOfNulls<ProfileHealthObservation>(total)
                 withContext(Dispatchers.IO) {
                     coroutineScope {
                         repeat(concurrency) {
@@ -831,7 +793,14 @@ class LuxyVpnViewModel internal constructor(
                                     currentCoroutineContext().ensureActive()
                                     val idx = nextIdx.getAndIncrement()
                                     if (idx >= total) break
-                                    outcomes[idx] = serverProbe.probe(targets[idx], verifyExitCountry = true)
+                                    val before = tunnelManager.observeHealth()
+                                    val outcome = serverProbe.probe(targets[idx], verifyExitCountry = true)
+                                    val observed = outcome.observedAt ?: tunnelManager.observeHealth()
+                                    if (outcome.recordable && before.networkGeneration == observed.networkGeneration) {
+                                        outcomes[idx] = ProfileHealthObservation(
+                                            targets[idx], observed, outcome, MeasurementType.PROXY_HTTP_204
+                                        )
+                                    }
                                     _retestProgress.update { progress -> (checkNotNull(progress).first + 1) to total }
                                 }
                             }
@@ -840,35 +809,12 @@ class LuxyVpnViewModel internal constructor(
                 }
                 // A batch dominated by transient network failures must not stamp health. Probe each
                 // configuration first, then decide once for the whole batch.
-                val suppressFailures = ProbeBatchPolicy.shouldSuppressHealthStamp(
-                    outcomes.mapNotNull { it?.errorCategory }
+                val generation = tunnelManager.currentNetworkGeneration()
+                val results = outcomes.filterNotNull().filter { it.time.networkGeneration == generation }
+                val suppressFailures = ProbeBatchPolicy.shouldSuppressHealthStamp(results.map { it.outcome.errorCategory })
+                repository.recordProfileObservations(
+                    results.filter { it.outcome.success || !suppressFailures }, tunnelManager::currentNetworkGeneration
                 )
-                withContext(Dispatchers.IO) {
-                    val results = ArrayList<ServerProfileEntity>(total)
-                    targets.forEachIndexed { idx, profile ->
-                        val outcome = outcomes[idx] ?: return@forEachIndexed
-                        val updated = when {
-                            outcome.success -> ConfigurationHealthTracker.recordSuccess(
-                                profile = profile,
-                                latencyMs = outcome.latencyMs,
-                                networkFingerprint = netFp,
-                                exitIp = outcome.exitIp,
-                                verifiedCountryCode = outcome.verifiedCountryCode,
-                                measurementType = MeasurementType.PROXY_HTTP_204
-                            )
-                            suppressFailures -> null
-                            else -> ConfigurationHealthTracker.recordFailure(
-                                profile = profile,
-                                category = outcome.errorCategory,
-                                safeMessage = outcome.errorMessage,
-                                networkFingerprint = netFp,
-                                measurementType = MeasurementType.PROXY_HTTP_204
-                            )
-                        }
-                        if (updated != null) results.add(updated)
-                    }
-                    repository.updateProfileHealthBatch(results)
-                }
                 showNotice("Finished testing $total configuration(s)")
             } catch (cancelled: CancellationException) {
                 showNotice("Health check cancelled")
@@ -1027,11 +973,11 @@ class LuxyVpnViewModel internal constructor(
         exitIp = exitIp,
         exitCountryCode = exitCountryCode,
         exitCountryConfidence = exitCountryConfidence,
-        connectivityVerified = connectivityVerified,
+        socksReachable = socksReachable,
         exitVerified = exitVerified,
-        dnsLeakProtected = dnsLeakProtected,
-        ipv6LeakProtected = ipv6LeakProtected,
-        vpnPostureAvailable = vpnPostureAvailable,
+        proxiedDnsResolved = proxiedDnsResolved,
+        vpnDnsOnly = vpnDnsOnly,
+        dualStackRoutesPresent = dualStackRoutesPresent,
         alwaysOnEnabled = alwaysOnEnabled,
         lockdownEnabled = lockdownEnabled,
         verificationState = verificationState,

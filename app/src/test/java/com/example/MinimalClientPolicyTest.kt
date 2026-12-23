@@ -64,7 +64,8 @@ class MinimalClientPolicyTest {
             assertFalse(ClientPolicy.isSupported(profile))
             assertTrue(runCatching {
                 XrayConfigCompiler.compileXrayConfigObject(profile,
-                    StabilitySettings(experimentalModeEnabled = true, allowUnencryptedVless = true), emptyList())
+                    StabilitySettings(experimentalModeEnabled = true, allowUnencryptedVless = true),
+                    emptyList(), verificationEndpoint = configTestEndpoint)
             }.isFailure)
         }
     }
@@ -127,7 +128,7 @@ class MinimalClientPolicyTest {
                 noiseEnabled = true, echEnabled = true, chainingMode = ChainingMode.NODE_TO_NODE,
                 relayNodeId = "relay", muxEnabled = true),
             listOf(RoutingRuleEntity(name = "Old bypass", matchType = "DOMAIN_SUFFIX",
-                pattern = "example.com", action = "DIRECT")), vless.copy(id = "relay")
+                 pattern = "example.com", action = "DIRECT")), vless.copy(id = "relay"), configTestEndpoint
         )
         val outbounds = root.getJSONArray("outbounds")
         val outbound = outbounds.getJSONObject(0)
@@ -137,7 +138,9 @@ class MinimalClientPolicyTest {
         assertFalse(stream.has("sockopt"))
         assertFalse(stream.has("finalmask"))
         assertFalse(stream.getJSONObject("tlsSettings").has("echConfigList"))
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(vless, StabilitySettings(), emptyList())
+        val baseline = XrayConfigCompiler.compileXrayConfigObject(
+            vless, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+        )
         assertEquals(baseline.toString(), root.toString())
         assertFalse(root.has("fakedns"))
         assertFalse(root.has("experimentalMode"))
