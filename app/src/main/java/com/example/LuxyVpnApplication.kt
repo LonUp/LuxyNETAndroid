@@ -37,7 +37,7 @@ class LuxyVpnApplication : Application() {
         appScope.launch {
             runCatching { CoreRoutingAssets.directory(this@LuxyVpnApplication) }
             runCatching { GeoIpDatabase.getInstance(this@LuxyVpnApplication) }
-            runCatching { repository.ensureMigrated(countryDetector) }
+            runCatching { repository.ensureMigrated() }
             runCatching {
                 SubscriptionRefreshScheduler.scheduleAll(
                     this@LuxyVpnApplication,

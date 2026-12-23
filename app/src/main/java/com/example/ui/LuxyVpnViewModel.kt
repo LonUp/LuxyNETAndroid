@@ -363,7 +363,6 @@ class LuxyVpnViewModel internal constructor(
             }
             var disconnectedForSwitch = false
             try {
-                repository.ensureMigrated(countryDetector)
                 val currentSettings = repository.getSettings()
                 val all = repository.getAllProfiles()
                 val subs = repository.getAllSubscriptions()
@@ -437,7 +436,6 @@ class LuxyVpnViewModel internal constructor(
         val startingSession = telemetry.value
         selectionJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                repository.ensureMigrated(countryDetector)
                 val currentSettings = repository.getSettings()
                 val selectedCountry = currentSettings.selectedCountryCode
                 val all = repository.getAllProfiles()

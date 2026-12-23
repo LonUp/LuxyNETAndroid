@@ -35,8 +35,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
@@ -51,9 +49,6 @@ class LuxyVpnRepository(
     private val db: LuxyVpnDatabase,
     private val dataStore: SettingsDataStore
 ) {
-    private val migrationMutex = Mutex()
-    @Volatile
-    private var migrationCompleted = false
     val profilesFlow: Flow<List<ServerProfileEntity>> = db.serverProfileDao().observeAll()
     val subscriptionsFlow: Flow<List<SubscriptionEntity>> = db.subscriptionDao().observeAll()
     val routingRulesFlow: Flow<List<RoutingRuleEntity>> = db.routingRuleDao().observeAll()
@@ -84,69 +79,9 @@ class LuxyVpnRepository(
     suspend fun getAllSubscriptions(): List<SubscriptionEntity> = db.subscriptionDao().getAll()
     suspend fun getSubscription(id: String): SubscriptionEntity? = db.subscriptionDao().getById(id)
 
-    /**
-     * Idempotent post-migration backfill: computes missing canonical fingerprints, runs offline
-     * Stage 1/2a country detection for unlabeled rows, and marks structurally invalid rows
-     * without ever deleting or overwriting existing user data or uncertain ownership.
-     */
-    suspend fun ensureMigrated(countryDetector: CountryDetector = CountryDetector()) {
-        if (migrationCompleted) {
-            // Retry retention cleanup on later entry points even after the data backfill succeeds.
-            runCatching { purgeExpiredTrash() }
-            return
-        }
-        migrationMutex.withLock {
-            if (migrationCompleted) {
-                runCatching { purgeExpiredTrash() }
-                return
-            }
-            withContext(Dispatchers.IO) {
-                val subs = db.subscriptionDao().getAll()
-                val subIds = subs.mapTo(HashSet()) { it.id }
-                val profiles = db.serverProfileDao().getAll()
-                val updates = ArrayList<ServerProfileEntity>()
-                for (p in profiles) {
-                    var next = p
-                    if (next.canonicalFingerprint.isBlank()) {
-                        val fp = ConfigFingerprint.compute(next)
-                        val resolvedSource = when {
-                            next.sourceType == SourceType.LEGACY_UNCLASSIFIED.name -> SourceType.LEGACY_UNCLASSIFIED.name
-                            next.subscriptionId != null && next.subscriptionId in subIds -> SourceType.SUBSCRIPTION.name
-                            next.subscriptionId == null && next.groupName in setOf("Local", "Imported", "") -> SourceType.MANUAL.name
-                            else -> SourceType.LEGACY_UNCLASSIFIED.name
-                        }
-                        next = next.copy(
-                            canonicalFingerprint = fp,
-                            sourceType = resolvedSource
-                        )
-                    }
-                    if (!ClientPolicy.isSupported(next) &&
-                        HealthStatus.parse(next.healthStatus) == HealthStatus.UNTESTED
-                    ) {
-                        next = next.copy(
-                            healthStatus = HealthStatus.INVALID.name,
-                            lastErrorCategory = ErrorCategory.INVALID_CONFIG.name
-                        )
-                    }
-                    if (CountryConfidence.parse(next.countryConfidence) == CountryConfidence.UNKNOWN &&
-                        next.countryCode == null
-                    ) {
-                        next = countryDetector.detectOffline(next)
-                    }
-                    if (next != p) updates += next
-                }
-                if (updates.isNotEmpty()) {
-                    db.withTransaction {
-                        updates.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
-                            db.serverProfileDao().upsertAll(chunk)
-                        }
-                    }
-                }
-                migrationCompleted = true
-                // Best effort for startup, retried on every later ensureMigrated call if it fails.
-                runCatching { purgeExpiredTrash() }
-            }
-        }
+    /** Opens the current Room schema for app/Always-on startup and applies Trash retention. */
+    suspend fun ensureMigrated() {
+        purgeExpiredTrash()
     }
     suspend fun updateSettings(transform: (StabilitySettings) -> StabilitySettings) {
         dataStore.updateSettings(transform)
@@ -190,7 +125,6 @@ class LuxyVpnRepository(
         countryDetector: CountryDetector = CountryDetector()
     ): ManualImportResult {
         if (nodes.isEmpty()) return ManualImportResult(0, 0, 0)
-        ensureMigrated(countryDetector)
         return withContext(Dispatchers.IO) {
             val existingAll = db.serverProfileDao().getAll()
             val existingIds = existingAll.mapTo(HashSet(existingAll.size)) { it.id }
@@ -431,7 +365,6 @@ class LuxyVpnRepository(
         db.deletedProfileBackupDao().deleteExpired(nowMs)
 
     suspend fun removeDuplicateManualProfiles(activeNodeId: String? = null): DeletedBackupBatch? {
-        ensureMigrated()
         val manual = db.serverProfileDao().getBySourceType(SourceType.MANUAL.name)
         if (manual.size <= 1) return null
         val grouped = manual.groupBy { it.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(it) } }

@@ -64,7 +64,6 @@ class LuxyVpnInstrumentationTest {
         app = compose.activity.application as LuxyVpnApplication
         withContext(Dispatchers.IO) {
             app.tunnelManager.disconnectAndAwait("instrumentation setup")
-            app.repository.ensureMigrated(app.countryDetector)
             clearAllData()
         }
         compose.waitForIdle()

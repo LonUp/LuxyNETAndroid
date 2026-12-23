@@ -49,6 +49,14 @@ overriding `gradle.properties`, so a committed value can never re-enable host ca
 this box has 4 cores / 8 GB RAM, and unlimited parallelism caused the long suite runtimes
 and the 2026-11-25 idling flake.
 
+## Pre-release data
+
+The current Room schema (v10) is the baseline. Builds with older database schemas
+require fresh app storage; an incompatible database is not erased automatically.
+The historical schema migrations, startup profile backfill and v5/v6/v8 upgrade
+fixtures have been retired. Current imports populate profile identity and metadata
+before saving, and startup only applies Trash retention.
+
 ## After the gate
 
 - Attach the gate-verified APKs to the draft release (`gh release create <tag> --draft`).
