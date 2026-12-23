@@ -138,9 +138,11 @@ class TunnelManagerExitVerificationTest {
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
         assertEquals(c2.id, tm.telemetry.value.activeNode?.id)
         assertEquals(com.example.data.model.VerificationState.INCONCLUSIVE, tm.telemetry.value.verificationState)
-        tm.disconnectAndAwait("start separately with a matching exit")
+        assertTrue(tm.disconnectAndAwait("start separately with a matching exit"))
+        // Disconnect also increments the ID; wait for the attempt allocated after it.
+        val disconnectedAttempt = tm.currentAttemptId()
         tm.connectCandidates(listOf(c3), ConnectionTarget.Country("DE"))
-        awaitUntil { tm.telemetry.value.activeNode?.id == c3.id && tm.currentAttemptId() > a2 }
+        awaitUntil { tm.telemetry.value.activeNode?.id == c3.id && tm.currentAttemptId() > disconnectedAttempt }
         tm.onTunnelEstablished(tm.currentAttemptId())
 
         // Should connect on c3 and persist verified exit info

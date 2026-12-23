@@ -61,7 +61,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
@@ -125,6 +124,7 @@ import com.example.i18n.BidiText
 import com.example.i18n.Digits
 import com.example.i18n.UiText
 import com.example.ui.theme.LocalLuxyColors
+import com.example.ui.theme.LuxySnackbarHost
 import com.example.ui.theme.LocalThemeConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -324,7 +324,7 @@ fun ManualConfigurationsOverlay(
     Scaffold(
         containerColor = colors.background,
         contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { LuxySnackbarHost(snackbar) },
         bottomBar = {
             if (selectedIds.isNotEmpty()) {
                 Surface(
@@ -1579,19 +1579,41 @@ internal fun HealthBadge(
     language: String,
     modifier: Modifier = Modifier,
     measurementType: MeasurementType = MeasurementType.NONE,
-    stale: Boolean = false
+    stale: Boolean = false,
+    compact: Boolean = false
 ) {
     val colors = LocalLuxyColors.current
+    val measurement = if (health == EffectiveHealthState.WORKING) {
+        measurementLabel(measurementType, latencyMs, language)
+    } else null
     val (label, tint) = when (health) {
         EffectiveHealthState.WORKING -> {
             val base = stringResource(R.string.manual_filter_working)
-            val measurement = measurementLabel(measurementType, latencyMs, language)
             (if (measurement != null) "$base · $measurement" else base) to colors.statusConnected
         }
         EffectiveHealthState.FAILED -> stringResource(R.string.manual_filter_failed) to colors.error
         EffectiveHealthState.UNTESTED -> stringResource(R.string.manual_filter_untested) to colors.primary
         EffectiveHealthState.DISABLED -> stringResource(R.string.manual_filter_disabled) to colors.onSurfaceVariant
         EffectiveHealthState.INVALID -> stringResource(R.string.manual_filter_invalid) to colors.error
+    }
+    val staleLabel = if (stale && health != EffectiveHealthState.UNTESTED) {
+        stringResource(R.string.manual_health_stale)
+    } else null
+    if (compact) {
+        val shortLabel = measurement ?: label
+        Surface(modifier = modifier, shape = CircleShape, color = tint.copy(alpha = 0.14f)) {
+            Text(
+                text = if (staleLabel != null) "$shortLabel · $staleLabel" else shortLabel,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp).semantics {
+                    if (measurement != null) contentDescription = if (staleLabel != null) "$label · $staleLabel" else label
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        return
     }
     Row(
         modifier = modifier,
@@ -1611,9 +1633,9 @@ internal fun HealthBadge(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false)
         )
-        if (stale && health != EffectiveHealthState.UNTESTED) {
+        if (staleLabel != null) {
             Text(
-                text = stringResource(R.string.manual_health_stale),
+                text = staleLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.primary,
                 maxLines = 1,

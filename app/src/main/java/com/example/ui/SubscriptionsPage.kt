@@ -64,7 +64,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -129,6 +128,7 @@ import com.example.i18n.Digits
 import com.example.i18n.UiText
 import com.example.ui.theme.LocalLuxyColors
 import com.example.ui.theme.LocalThemeConfig
+import com.example.ui.theme.LuxySnackbarHost
 import java.text.NumberFormat
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -266,7 +266,7 @@ fun SubscriptionsPage(
     Scaffold(
         containerColor = colors.background,
         contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(snackbar) }
+        snackbarHost = { LuxySnackbarHost(snackbar) }
     ) { insets ->
         Box(
             modifier = Modifier
@@ -1632,7 +1632,7 @@ private fun AddConfigurationSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.surface,
+        containerColor = colors.background,
         contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.outline) }
@@ -1653,28 +1653,28 @@ private fun AddConfigurationSheet(
                 color = colors.onBackground,
                 modifier = Modifier.padding(bottom = 4.dp)
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Outlined.ContentPaste,
                 title = stringResource(R.string.sub_add_clipboard_title),
                 description = stringResource(R.string.sub_add_clipboard_desc),
                 enabled = enabled,
                 onClick = onImportClipboard
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Outlined.FolderOpen,
                 title = stringResource(R.string.sub_add_file_title),
                 description = stringResource(R.string.sub_add_file_desc),
                 enabled = enabled,
                 onClick = onImportFile
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Outlined.QrCodeScanner,
                 title = stringResource(R.string.qr_scan_title),
                 description = stringResource(R.string.qr_scan_description),
                 enabled = enabled,
                 onClick = onScanQr
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Rounded.Link,
                 title = stringResource(R.string.sub_add_url_title),
                 description = stringResource(R.string.sub_add_url_desc),
@@ -1751,7 +1751,7 @@ private fun BackupRestoreSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.surface,
+        containerColor = colors.background,
         contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.outline) }
@@ -1772,14 +1772,14 @@ private fun BackupRestoreSheet(
                 color = colors.onBackground,
                 modifier = Modifier.padding(bottom = 4.dp)
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Outlined.Lock,
                 title = stringResource(R.string.backup_export_title),
                 description = stringResource(R.string.backup_export_desc),
                 enabled = exportEnabled,
                 onClick = onExport
             )
-            AddConfigurationOptionRow(
+            SheetNavigationCard(
                 icon = Icons.Outlined.History,
                 title = stringResource(R.string.backup_restore_title),
                 description = stringResource(R.string.backup_restore_desc),
@@ -1801,72 +1801,6 @@ private fun BackupRestoreSheet(
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun AddConfigurationOptionRow(
-    icon: ImageVector,
-    title: String,
-    description: String,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    val colors = LocalLuxyColors.current
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
-        color = colors.surfaceContainer,
-        border = BorderStroke(1.dp, colors.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 68.dp)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.accentSoft,
-                border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.20f)),
-                modifier = Modifier.size(42.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = if (enabled) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.45f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (enabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.5f)
-                )
-                Text(
-                    text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant
-                )
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = colors.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }

@@ -22,8 +22,10 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -38,13 +40,15 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import com.example.core.CountryOption
+import com.example.core.ConfigIdentityLabel
 import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
+import com.example.core.CountryOption
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ConnectionSourceSummary
 import com.example.data.model.ConnectionState
 import com.example.data.model.TunnelTelemetry
+import com.example.i18n.BidiText
 import com.example.ui.MinimalHome
 import com.example.ui.ExactTargetDisplay
 import com.example.ui.ServerTargetSwitchDialog
@@ -372,9 +376,9 @@ class MinimalHomeTest {
         val target = ConnectionTarget.Exact(locked.id)
         render(exactTarget = ExactTargetDisplay(target, locked, null), exactProfiles = listOf(locked))
         compose.onNodeWithText("Locked configuration").assertIsDisplayed().performClick()
-        compose.onNodeWithText("Choose an exact server").performClick()
-        compose.onNodeWithText("Search servers").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Selected").assertIsDisplayed()
+        compose.onNodeWithText("Select specific server").performClick()
+        compose.onNodeWithContentDescription("Search servers").assertIsDisplayed()
+        compose.onNode(hasText("Locked configuration") and isSelected()).assertIsDisplayed()
         for (secret in listOf(locked.address, locked.port.toString(), locked.uuidOrPassword)) {
             compose.onAllNodesWithText(secret, substring = true, useUnmergedTree = true).assertCountEquals(0)
             compose.onAllNodesWithContentDescription(secret, substring = true, useUnmergedTree = true).assertCountEquals(0)
@@ -402,18 +406,55 @@ class MinimalHomeTest {
             uuidOrPassword = "11111111-2222-3333-4444-555555555555", manualCountryCode = "DE"
         )
         val dutch = german.copy(
-            id = "nl", name = "Rotterdam", address = "nl.example.test",
+            id = "nl", name = "🇳🇱 Rotterdam", address = "nl.example.test",
             manualCountryCode = "NL", subscriptionId = "work", sourceType = "SUBSCRIPTION", isPinned = true
         )
         var target: ConnectionTarget? = null
         render(exactProfiles = listOf(german, dutch), onSelectTarget = { target = it })
         compose.onNodeWithText("Automatic").performClick()
-        compose.onNodeWithText("Choose an exact server").performClick()
-        compose.onNodeWithText("Search servers").performTextInput("Rotterdam")
+        compose.onNodeWithText("Select specific server").performClick()
+        val search = compose.onNodeWithContentDescription("Search servers")
+        search.performTextInput("Rotterdam")
         compose.onAllNodesWithText("Berlin").assertCountEquals(0)
+        compose.onNodeWithContentDescription("Clear search").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Berlin").assertIsDisplayed()
+        search.performTextInput("Rotterdam")
         compose.onNodeWithContentDescription("Preferred").assertIsDisplayed()
         compose.onNode(hasText("Rotterdam") and hasContentDescription("Preferred")).performClick()
         assertEquals(ConnectionTarget.Exact(dutch.id), target)
+    }
+
+    @Config(qualifiers = "fa-ldrtl-w360dp-h640dp")
+    @Test fun persianExactServerCardShowsOneFlagAndIsolatesItsMetadata() {
+        val profile = ServerProfileEntity(
+            id = "en-gb", name = "🇬🇧 GB", address = "test.example.net", protocol = "VLESS",
+            port = 443, security = "TLS", uuidOrPassword = "11111111-2222-3333-4444-555555555555",
+            manualCountryCode = "GB"
+        )
+        val locale = Locale.forLanguageTag("fa")
+        val country = Locale.Builder().setRegion("GB").build().getDisplayCountry(locale)
+        render(
+            language = "fa",
+            exactTarget = ExactTargetDisplay(ConnectionTarget.Exact(profile.id), profile, null),
+            exactProfiles = listOf(profile)
+        )
+        compose.onNodeWithText(profile.name).performClick()
+        compose.onNodeWithText("انتخاب سرور مشخص").performClick()
+        val card = compose.onNodeWithText(country).assertIsDisplayed().assertIsSelected()
+        val cardText = card.fetchSemanticsNode().config[SemanticsProperties.Text].joinToString(" ") { it.text }
+        assertEquals(1, cardText.windowed("🇬🇧".length).count { it == "🇬🇧" })
+        val title = compose.onNodeWithText(country, useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
+        val layouts = mutableListOf<TextLayoutResult>()
+        val metadata = compose.onNodeWithText(
+            BidiText.isolateLtr(ConfigIdentityLabel.shortLabel(profile), locale),
+            useUnmergedTree = true
+        ).assertIsDisplayed().performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue(metadata.top >= title.bottom)
+        assertEquals(1, layouts.single().lineCount)
+        assertTrue(!layouts.single().isLineEllipsized(0))
+        screenshot("exact-server-fa", modal = true)
     }
 
     @Config(qualifiers = "fa-w360dp-h640dp")
@@ -489,6 +530,14 @@ class MinimalHomeTest {
         )
         compose.onNodeWithText("۱۲٫۳ مگابایت").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("۱٫۲۳ مگابایت").performScrollTo().assertIsDisplayed()
+        val trafficLayouts = mutableListOf<TextLayoutResult>()
+        val trafficLabel = compose.onNodeWithText("ترافیک پراکسی").assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(trafficLayouts) }
+            .fetchSemanticsNode().boundsInRoot
+        val download = compose.onNodeWithText("۱۲٫۳ مگابایت").fetchSemanticsNode().boundsInRoot
+        assertEquals(1, trafficLayouts.single().lineCount)
+        assertTrue(!trafficLayouts.single().hasVisualOverflow)
+        assertEquals(download.center.y, trafficLabel.center.y, 1f)
         compose.onNodeWithText("203.0.113.7", substring = true).assertIsDisplayed()
         val renderedIp = compose.onAllNodesWithText("203.0.113.7", substring = true)
             .fetchSemanticsNodes()
@@ -555,14 +604,15 @@ class MinimalHomeTest {
             detailsExpanded = true
         )
         compose.onNodeWithText("جزئیات اتصال").assertIsDisplayed()
-        compose.onNodeWithText("IP").assertIsDisplayed()
-         compose.onNodeWithText("ترافیک عبوری از پراکسی").assertIsDisplayed()
+        compose.onNodeWithText("آی‌پی").assertIsDisplayed()
+        compose.onNodeWithText("ترافیک پراکسی").assertIsDisplayed()
         screenshot("connected-expanded-fa-large")
-        for (amount in listOf("۱۲٫۳ مگابایت", "۱٫۲۳ مگابایت")) {
+        for (amount in listOf("ترافیک پراکسی", "۱۲٫۳ مگابایت", "۱٫۲۳ مگابایت")) {
             val layouts = mutableListOf<TextLayoutResult>()
             compose.onNodeWithText(amount).performScrollTo().assertIsDisplayed()
                 .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
             val layout = layouts.single()
+            assertEquals(1, layout.lineCount)
             assertTrue("$amount must fit without ellipsis", !layout.isLineEllipsized(0))
         }
     }

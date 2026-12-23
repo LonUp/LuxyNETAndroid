@@ -22,18 +22,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,17 +52,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -72,6 +81,7 @@ import com.example.data.model.MeasurementType
 import com.example.i18n.BidiText
 import com.example.i18n.Digits
 import com.example.ui.theme.LocalLuxyColors
+import java.util.Locale
 
 internal data class ExactTargetDisplay(
     val target: ConnectionTarget.Exact,
@@ -216,7 +226,7 @@ internal fun ServerTargetSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
+        containerColor = colors.background,
         contentColor = colors.onSurface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         dragHandle = { BottomSheetDefaults.DragHandle(color = colors.outline) }
@@ -241,7 +251,17 @@ internal fun ServerTargetSheet(
                     }
                 }
                 if (profiles.isNotEmpty()) item("exact") {
-                    TargetRow(false, { browsing = true }, leading = { TargetIcon(exact = true) }) {
+                    TargetRow(
+                        selected = false,
+                        onClick = { browsing = true },
+                        leading = { TargetIcon(exact = true) },
+                        trailing = {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
+                                Modifier.size(20.dp), tint = colors.onSurfaceVariant
+                            )
+                        }
+                    ) {
                         Text(stringResource(R.string.target_exact_servers), style = MaterialTheme.typography.bodyLarge)
                     }
                 }
@@ -282,8 +302,10 @@ internal fun SubscriptionServerTargetSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
-        contentColor = colors.onSurface
+        containerColor = colors.background,
+        contentColor = colors.onSurface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.outline) }
     ) {
         ExactServerList(profiles, subscriptionNames, selectedProfileId, networkFingerprint, onSelect, enabledIds)
     }
@@ -299,10 +321,12 @@ private fun ExactServerList(
     enabledIds: Set<String>? = null,
     onBack: (() -> Unit)? = null
 ) {
+    val colors = LocalLuxyColors.current
     val locale = LocalConfiguration.current.locales[0]
     val manual = stringResource(R.string.manual_title)
     val locked = stringResource(R.string.target_locked_server)
     val unnamed = stringResource(R.string.target_unnamed_server)
+    val searchLabel = stringResource(R.string.target_search)
     // Search only presentation fields. A query, subscription URL, or raw profile never enters saved state.
     var search by remember { mutableStateOf("") }
     val groups = remember(profiles, sourceNames, search, locale, manual, locked, unnamed) {
@@ -317,23 +341,47 @@ private fun ExactServerList(
     }
     LazyColumn(
         Modifier.fillMaxWidth().imePadding(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (onBack != null) item("back") {
-            TextButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(stringResource(R.string.location_sheet_title))
-            }
-        }
         item("search") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TargetHeading(stringResource(R.string.target_exact_servers))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                stringResource(R.string.target_back_to_location),
+                                tint = colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                    HomeToolHeading(stringResource(R.string.target_exact_servers))
+                }
                 OutlinedTextField(
-                    value = search, onValueChange = { search = it },
-                    label = { Text(stringResource(R.string.target_search)) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text(searchLabel) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Rounded.Close, stringResource(R.string.target_clear_search))
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = searchLabel },
+                    shape = RoundedCornerShape(14.dp),
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = colors.surface,
+                        unfocusedContainerColor = colors.surface,
+                        focusedBorderColor = colors.primary.copy(alpha = 0.6f),
+                        unfocusedBorderColor = colors.outlineVariant,
+                        focusedLeadingIconColor = colors.onSurfaceVariant,
+                        unfocusedLeadingIconColor = colors.onSurfaceVariant
+                    )
                 )
             }
         }
@@ -349,29 +397,115 @@ private fun ExactServerList(
                 val country = remember(profile, locale) {
                     ServerCountryResolver.effectiveCountryCode(profile)?.let { ServerCountryResolver.optionForCode(it, locale) }
                 }
-                val enabled = enabledIds == null || profile.id in enabledIds
-                TargetRow(
-                    selectedId == profile.id, { onSelect(profile.id) }, enabled = enabled,
-                    leading = { Text(country?.flag.orEmpty(), Modifier.clearAndSetSemantics {}, fontSize = 20.sp) },
-                    trailing = {
-                        if (profile.isPinned) Icon(
+                ExactServerCard(
+                    profile = profile,
+                    country = country,
+                    locale = locale,
+                    networkFingerprint = networkFingerprint,
+                    selected = selectedId == profile.id,
+                    enabled = enabledIds == null || profile.id in enabledIds,
+                    onClick = { onSelect(profile.id) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExactServerCard(
+    profile: ServerProfileEntity,
+    country: CountryOption?,
+    locale: Locale,
+    networkFingerprint: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = LocalLuxyColors.current
+    val name = targetDisplayName(profile)
+    val flaglessName = countryFlagPattern.replace(name, "").trim()
+    val label = when {
+        flaglessName.isBlank() -> country?.name ?: stringResource(R.string.target_unnamed_server)
+        country != null && flaglessName.equals(country.code, ignoreCase = true) -> country.name
+        else -> flaglessName
+    }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().semantics { this.selected = selected },
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) lerp(colors.surface, colors.primary, 0.07f) else colors.surface,
+        border = BorderStroke(1.dp, if (selected) colors.primary.copy(alpha = 0.65f) else colors.outlineVariant)
+    ) {
+        Column(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 7.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (country != null) {
+                    Text(country.flag, fontSize = 18.sp)
+                } else {
+                    Icon(
+                        Icons.Outlined.Dns, stringResource(R.string.manual_country_unknown),
+                        Modifier.size(20.dp), tint = colors.onSurfaceVariant
+                    )
+                }
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = label,
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (enabled) colors.onSurface else colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (profile.isPinned) {
+                        Icon(
                             Icons.Rounded.Star, stringResource(R.string.manual_filter_preferred),
-                            Modifier.size(18.dp), tint = LocalLuxyColors.current.primary
+                            Modifier.size(16.dp), tint = colors.primary
                         )
                     }
-                ) {
-                    Text(targetDisplayName(profile), style = MaterialTheme.typography.bodyLarge)
-                    Text(country?.name ?: stringResource(R.string.manual_country_unknown), style = MaterialTheme.typography.bodySmall)
-                    Text(BidiText.isolateLtr(ConfigIdentityLabel.shortLabel(profile), locale), style = MaterialTheme.typography.labelSmall)
-                    if (!enabled) Text(stringResource(R.string.target_row_unavailable), style = MaterialTheme.typography.bodySmall)
+                }
+                if (enabled) {
                     HealthBadge(
                         HealthPolicy.effectiveHealthState(profile, currentNetworkFingerprint = networkFingerprint),
                         profile.latencyMs, locale.language,
+                        modifier = Modifier.widthIn(max = 136.dp),
                         measurementType = MeasurementType.parse(profile.lastMeasurementType),
-                        stale = HealthPolicy.isHealthStale(profile, currentNetworkFingerprint = networkFingerprint)
+                        stale = HealthPolicy.isHealthStale(profile, currentNetworkFingerprint = networkFingerprint),
+                        compact = true
                     )
+                } else {
+                    Surface(
+                        modifier = Modifier.widthIn(max = 136.dp),
+                        shape = CircleShape,
+                        color = colors.surfaceContainer
+                    ) {
+                        Text(
+                            stringResource(R.string.target_row_unavailable),
+                            Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
+            Text(
+                text = BidiText.isolateLtr(ConfigIdentityLabel.shortLabel(profile), locale),
+                modifier = Modifier.padding(start = 28.dp),
+                style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -394,15 +528,15 @@ private fun TargetIcon(exact: Boolean) {
 private fun TargetRow(
     selected: Boolean,
     onClick: () -> Unit,
-    enabled: Boolean = true,
     leading: @Composable () -> Unit,
     trailing: @Composable () -> Unit = {},
     content: @Composable () -> Unit
 ) {
     val colors = LocalLuxyColors.current
     Surface(
-        onClick = onClick, enabled = enabled, shape = RoundedCornerShape(14.dp),
-        color = if (selected) colors.accentSoft else Color.Transparent,
+        onClick = onClick, shape = RoundedCornerShape(14.dp),
+        color = if (selected) lerp(colors.surface, colors.primary, 0.07f) else colors.surface,
+        border = BorderStroke(1.dp, if (selected) colors.primary.copy(alpha = 0.65f) else colors.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -429,6 +563,7 @@ private fun targetDisplayName(profile: ServerProfileEntity?): String {
 }
 
 private val targetLabelControls = Regex("[\\p{Cc}\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+private val countryFlagPattern = Regex("[\\x{1F1E6}-\\x{1F1FF}]{2}")
 
 private fun safeUserLabel(label: String): String = SensitiveDataRedactor.redact(label)
     .replace(targetLabelControls, " ").trim()

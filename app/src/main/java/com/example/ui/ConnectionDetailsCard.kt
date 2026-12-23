@@ -52,7 +52,7 @@ import java.util.Locale
 /**
  * Collapsible connection telemetry card for Home.
  *
- * The expanded body shows exit IP, total traffic, and optional tools. Missing IP is explicit rather
+ * The expanded body shows exit IP and total traffic. Missing IP is explicit rather
  * than replaced with a fabricated address.
  */
 @Composable
@@ -62,9 +62,7 @@ fun ConnectionDetailsCard(
     language: String,
     locale: Locale,
     modifier: Modifier = Modifier,
-    expanded: Boolean = false,
-    onDiagnostics: (() -> Unit)? = null,
-    onLogs: (() -> Unit)? = null
+    expanded: Boolean = false
 ) {
     val colors = LocalLuxyColors.current
     val toggleLabel = stringResource(
@@ -107,7 +105,6 @@ fun ConnectionDetailsCard(
                     language = language,
                     locale = locale
                 )
-                ConnectionToolLinks(onDiagnostics, onLogs)
             }
         }
     }

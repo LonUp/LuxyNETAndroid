@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,7 +46,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -100,6 +100,7 @@ import com.example.data.model.TunnelTelemetry
 import com.example.i18n.Digits
 import com.example.i18n.UiText
 import com.example.ui.theme.LocalLuxyColors
+import com.example.ui.theme.LuxySnackbarHost
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -140,9 +141,9 @@ fun LuxyVpnApp(
     val emptyClipboard = stringResource(R.string.minimal_empty_clipboard)
     var showSubscriptions by rememberSaveable { mutableStateOf(false) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
-    var showTrafficRules by rememberSaveable { mutableStateOf(false) }
     var showAppExclusions by rememberSaveable { mutableStateOf(false) }
     var tool by rememberSaveable { mutableStateOf<HomeTool?>(null) }
+    val showTrafficRules = tool == HomeTool.TRAFFIC_RULES
     val canManageSubscriptions = (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) &&
         !selecting && !permissionPending
     BackHandler(enabled = showSubscriptions) { showSubscriptions = false }
@@ -320,8 +321,7 @@ fun LuxyVpnApp(
         snackbar = snackbar,
         onConnect = onRequestConnect,
         onSubscriptions = { showSubscriptions = true },
-        onTrafficRules = { showTrafficRules = true },
-        onTool = { tool = it },
+        onSettings = { tool = HomeTool.MENU },
         selectedCountry = selectedCountry,
         availableCountries = availableCountries,
         countryCounts = matchingCountsByCountry,
@@ -342,23 +342,23 @@ fun LuxyVpnApp(
         detailsExpanded = detailsExpanded,
         onToggleDetailsExpanded = viewModel::toggleDetailsExpanded
     )
-    if (showTrafficRules) {
-        val pending by viewModel.trafficRulesPendingReconnect.collectAsStateWithLifecycle()
-        TrafficRulesSheet(
-            settings = settings,
-            telemetry = homeTelemetry,
-            pendingReconnect = pending,
-            snackbar = trafficSnackbar,
-            onSelectMode = { viewModel.setDirectRoutingMode(it) },
-            onBypassLan = { viewModel.setBypassLan(it) },
-            onBlockAds = { viewModel.setBlockAds(it) },
-            onManageExclusions = { showAppExclusions = true },
-            onReconnect = { viewModel.reconnectWithTrafficRules() },
-            onDismiss = { showTrafficRules = false }
-        )
-    }
     when (tool) {
         HomeTool.MENU -> HomeToolsMenu(onSelect = { tool = it }, onDismiss = { tool = null })
+        HomeTool.TRAFFIC_RULES -> {
+            val pending by viewModel.trafficRulesPendingReconnect.collectAsStateWithLifecycle()
+            TrafficRulesSheet(
+                settings = settings,
+                canReconnect = state == ConnectionState.CONNECTED,
+                pendingReconnect = pending,
+                snackbar = trafficSnackbar,
+                onSelectMode = { viewModel.setDirectRoutingMode(it) },
+                onBypassLan = { viewModel.setBypassLan(it) },
+                onBlockAds = { viewModel.setBlockAds(it) },
+                onManageExclusions = { showAppExclusions = true },
+                onReconnect = { viewModel.reconnectWithTrafficRules() },
+                onDismiss = { tool = null }
+            )
+        }
         HomeTool.DIAGNOSTICS -> DiagnosticsSheet(
             viewModel.diagnostics, homeTelemetry.hasVerifiedDiagnosticTunnel
         ) { tool = null }
@@ -381,8 +381,7 @@ internal fun MinimalHome(
     snackbar: SnackbarHostState,
     onConnect: () -> Unit,
     onSubscriptions: (() -> Unit)? = null,
-    onTrafficRules: (() -> Unit)? = null,
-    onTool: ((HomeTool) -> Unit)? = null,
+    onSettings: (() -> Unit)? = null,
     selectedCountry: CountryOption? = null,
     availableCountries: List<CountryOption> = emptyList(),
     selectedCountryAvailable: Boolean = true,
@@ -477,7 +476,7 @@ internal fun MinimalHome(
     Scaffold(
         containerColor = colors.background,
         contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(snackbar) }
+        snackbarHost = { LuxySnackbarHost(snackbar) }
     ) { insets ->
         Box(
             modifier = Modifier
@@ -501,6 +500,7 @@ internal fun MinimalHome(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -522,6 +522,24 @@ internal fun MinimalHome(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium
                             )
+                        }
+                    }
+                    if (onSettings != null) {
+                        Surface(
+                            onClick = onSettings,
+                            shape = CircleShape,
+                            color = colors.surface,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = stringResource(R.string.home_tools),
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -713,24 +731,11 @@ internal fun MinimalHome(
                         expanded = detailsExpanded,
                         onToggleExpanded = onToggleDetailsExpanded,
                         language = language,
-                        locale = locale,
-                        onTool = onTool
+                        locale = locale
                     )
                 }
                 Spacer(Modifier.weight(1f))
 
-                FlowRow(horizontalArrangement = Arrangement.Center) {
-                    if (onTrafficRules != null) {
-                        TextButton(onClick = onTrafficRules, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text(stringResource(R.string.traffic_rules_title))
-                        }
-                    }
-                    if (onTool != null) {
-                        TextButton(onClick = { onTool(HomeTool.MENU) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text(stringResource(R.string.home_tools))
-                        }
-                    }
-                }
                 if (totalStoredCount == 0 && serverCount == 0) {
                     Row(
                         modifier = Modifier.padding(bottom = 8.dp),
@@ -836,8 +841,7 @@ private fun HomeConnectionDetailsCard(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     language: String,
-    locale: Locale,
-    onTool: ((HomeTool) -> Unit)?
+    locale: Locale
 ) {
     val snapshot = if (expanded && telemetryFlow != null) {
         val live by telemetryFlow.collectAsStateWithLifecycle()
@@ -848,9 +852,7 @@ private fun HomeConnectionDetailsCard(
         expanded = expanded,
         onToggleExpanded = onToggleExpanded,
         language = language,
-        locale = locale,
-        onDiagnostics = onTool?.let { { it(HomeTool.DIAGNOSTICS) } },
-        onLogs = onTool?.let { { it(HomeTool.LOGS) } }
+        locale = locale
     )
 }
 

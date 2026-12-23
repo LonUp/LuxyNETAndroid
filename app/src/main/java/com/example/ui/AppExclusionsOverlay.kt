@@ -28,7 +28,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +56,7 @@ import com.example.core.InstalledAppCatalog
 import com.example.i18n.BidiText
 import com.example.i18n.Digits
 import com.example.ui.theme.LocalLuxyColors
+import com.example.ui.theme.LuxySnackbarHost
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -124,7 +124,7 @@ internal fun AppExclusionsContent(
                 }
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { LuxySnackbarHost(snackbar) },
         containerColor = colors.background,
         contentWindowInsets = WindowInsets.safeDrawing
     ) { padding ->

@@ -118,7 +118,7 @@ class MinimalActivitySmokeTest {
 
     @Test fun homeToolsOpensTheRealDiagnosticsSessionWithoutStartingARequest() {
         fun text(id: Int) = compose.activity.getString(id)
-        compose.onNodeWithText(text(R.string.home_tools)).performClick()
+        compose.onNodeWithContentDescription(text(R.string.home_tools)).assertIsDisplayed().performClick()
         compose.onNodeWithText(text(R.string.diagnostics_title)).performClick()
         compose.onNodeWithText(text(R.string.diagnostics_no_verified_tunnel)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.diagnostics_run_direct)).assertIsEnabled()
