@@ -19,24 +19,24 @@ import com.example.data.local.SubscriptionEntity
  */
 object SubscriptionRefreshScheduler {
     const val ACTION_REFRESH_DUE = "com.example.core.SUBSCRIPTION_REFRESH_DUE"
-    const val EXTRA_SUBSCRIPTION_ID = "extra_subscription_id"
+    internal const val REFRESH_URI_SCHEME = "luxynet-subscription"
     private val retryDelaysMinutes = longArrayOf(15, 30, 60, 120, 240)
 
     fun scheduleAll(context: Context, subscriptions: List<SubscriptionEntity>, nowMs: Long) {
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         subscriptions.forEach { subscription ->
-            cancelLegacyAlarm(context, alarmManager, subscription.id)
-            val operation = pendingIntent(context, subscription.id)
             val dueAt = nextDueAt(subscription)
             if (dueAt == null) {
-                alarmManager.cancel(operation)
+                cancel(context, alarmManager, subscription.id)
                 return@forEach
             }
             val delayMs = if (dueAt > nowMs) dueAt - nowMs else 60_000L
             alarmManager.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
                 SystemClock.elapsedRealtime() + delayMs,
-                operation
+                PendingIntent.getBroadcast(
+                    context, 0, refreshIntent(context, subscription.id), PendingIntent.FLAG_IMMUTABLE
+                )
             )
         }
     }
@@ -64,31 +64,14 @@ object SubscriptionRefreshScheduler {
     fun refreshIntent(context: Context, subscriptionId: String): Intent =
         Intent(context, SubscriptionRefreshReceiver::class.java).apply {
             action = ACTION_REFRESH_DUE
-            // PendingIntent identity ignores extras, and different IDs can share a hash code.
-            data = Uri.fromParts("luxynet-subscription", subscriptionId, null)
-            putExtra(EXTRA_SUBSCRIPTION_ID, subscriptionId)
+            data = Uri.fromParts(REFRESH_URI_SCHEME, subscriptionId, null)
         }
 
-    private fun pendingIntent(context: Context, subscriptionId: String): PendingIntent =
+    private fun cancel(context: Context, alarmManager: AlarmManager, subscriptionId: String) {
         PendingIntent.getBroadcast(
             context,
             0,
             refreshIntent(context, subscriptionId),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    private fun cancel(context: Context, alarmManager: AlarmManager, subscriptionId: String) {
-        cancelLegacyAlarm(context, alarmManager, subscriptionId)
-        alarmManager.cancel(pendingIntent(context, subscriptionId))
-    }
-
-    private fun cancelLegacyAlarm(context: Context, alarmManager: AlarmManager, subscriptionId: String) {
-        // Alarms from before per-ID intent data used only the hash as their request code.
-        val legacyIntent = refreshIntent(context, subscriptionId).apply { data = null }
-        PendingIntent.getBroadcast(
-            context,
-            subscriptionId.hashCode(),
-            legacyIntent,
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )?.let(alarmManager::cancel)
     }

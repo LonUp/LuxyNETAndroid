@@ -3,10 +3,8 @@ package com.example.core
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.example.LuxyVpnApplication
 import com.example.data.import.ProfileImporter
-import com.example.data.local.LuxyVpnDatabase
-import com.example.data.local.SettingsDataStore
-import com.example.data.repository.LuxyVpnRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,16 +14,17 @@ import kotlinx.coroutines.launch
 class SubscriptionRefreshReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != SubscriptionRefreshScheduler.ACTION_REFRESH_DUE) return
-        val subscriptionId = intent.getStringExtra(SubscriptionRefreshScheduler.EXTRA_SUBSCRIPTION_ID)
-            ?: return
-        val appContext = context.applicationContext
+        val subscriptionId = intent.data
+            ?.takeIf { it.scheme == SubscriptionRefreshScheduler.REFRESH_URI_SCHEME }
+            ?.schemeSpecificPart?.takeIf { it.isNotBlank() } ?: return
+        val app = context.applicationContext as LuxyVpnApplication
         val result = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val repository = resolveRepository(appContext)
-                ProfileImporter(repository).refreshSubscription(subscriptionId, automatic = true)
+                val repository = app.repository
+                ProfileImporter(repository, app.countryDetector).refreshSubscription(subscriptionId, automatic = true)
                 SubscriptionRefreshScheduler.scheduleAll(
-                    appContext,
+                    app,
                     listOfNotNull(repository.getSubscription(subscriptionId)),
                     System.currentTimeMillis()
                 )
@@ -35,14 +34,5 @@ class SubscriptionRefreshReceiver : BroadcastReceiver() {
                 result?.finish()
             }
         }
-    }
-
-    internal fun resolveRepository(context: Context): com.example.data.repository.LuxyVpnRepository {
-        val application = context as? com.example.LuxyVpnApplication
-        if (application != null) return application.repository
-        return LuxyVpnRepository(
-            LuxyVpnDatabase.getInstance(context),
-            SettingsDataStore(context)
-        )
     }
 }

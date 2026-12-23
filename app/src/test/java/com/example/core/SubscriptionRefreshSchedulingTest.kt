@@ -7,8 +7,11 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.LuxyVpnApplication
 import com.example.data.import.ProfileImporter
 import com.example.data.local.SubscriptionEntity
+import com.example.data.model.CountryConfidence
+import com.example.data.model.CountrySource
 import com.example.data.repository.LuxyVpnRepository
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -58,8 +61,7 @@ class SubscriptionRefreshSchedulingTest {
 
     private fun triggerAt(id: String): Long? =
         Shadows.shadowOf(app.getSystemService(AlarmManager::class.java)).scheduledAlarms.singleOrNull { alarm ->
-            Shadows.shadowOf(alarm.operation).savedIntent
-                .getStringExtra(SubscriptionRefreshScheduler.EXTRA_SUBSCRIPTION_ID) == id
+            Shadows.shadowOf(alarm.operation).savedIntent.data?.schemeSpecificPart == id
         }?.triggerAtMs
 
     @Test
@@ -169,6 +171,40 @@ class SubscriptionRefreshSchedulingTest {
 
         assertEquals(1, app.repository.getAllSubscriptions().single().nodeCount)
         assertEquals(alarmsBefore, alarmCount())
+    }
+
+    @Test
+    fun receiverRefreshRetainsGeoIpEstimateAndDetectsNewNumericNodes() = runBlocking {
+        val ir = node.replace("one.example", "5.160.0.1")
+        val nl = node.replace("one.example", "91.108.4.1")
+        server.enqueue(MockResponse().setBody("$ir#First"))
+        val url = server.url("/geoip").toString()
+        val seed = ProfileImporter(app.repository, app.countryDetector).importSubscriptionUrl(url)
+        assertEquals(1, seed.subscriptions)
+        val original = app.repository.getAllProfiles().single()
+        assertEquals("IR", original.countryCode)
+        assertEquals(CountrySource.GEOIP.name, original.countrySource)
+
+        val subscription = app.repository.getAllSubscriptions().single()
+        app.repository.saveSubscription(subscription.copy(lastUpdatedAt = System.currentTimeMillis() - 13 * 3_600_000L))
+        server.enqueue(MockResponse().setBody("$ir#Renamed\n$nl#New"))
+        SubscriptionRefreshReceiver().onReceive(app, SubscriptionRefreshScheduler.refreshIntent(app, subscription.id))
+
+        val refreshed = withTimeout(20_000L) {
+            val profiles = app.repository.profilesFlow.first { it.size == 2 }
+            while (triggerAt(subscription.id) == null) delay(50L)
+            profiles.associateBy { it.address }
+        }
+        val retained = refreshed.getValue("5.160.0.1")
+        val added = refreshed.getValue("91.108.4.1")
+        assertEquals(original.id, retained.id)
+        assertEquals("Renamed", retained.name)
+        assertEquals("IR", retained.countryCode)
+        assertEquals("NL", added.countryCode)
+        for (profile in refreshed.values) {
+            assertEquals(CountryConfidence.ESTIMATED.name, profile.countryConfidence)
+            assertEquals(CountrySource.GEOIP.name, profile.countrySource)
+        }
     }
 
     @Test
