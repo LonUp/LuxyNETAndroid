@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -99,7 +100,10 @@ class LuxyVpnTileService : TileService() {
         tile.updateTile()
     }
 
-    @Suppress("DEPRECATION") // The Intent overload is required below Android 14.
+    // This lint check uses targetSdk without inspecting the runtime guard below. The PendingIntent
+    // overload does not exist on API 24–33.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    @Suppress("DEPRECATION")
     private fun openApp() {
         if (scope.coroutineContext[Job]?.isActive != true) return
         val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
