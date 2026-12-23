@@ -8,7 +8,9 @@ internal object BuiltInNetworkDefaults {
     const val VPN_DNS = "10.89.0.2"
     private const val ADS = "geosite:category-ads-all"
     private val localDomains = listOf(
-        "domain:localhost", "domain:localdomain", "domain:local", "domain:lan", "domain:home.arpa"
+        // Xray's DNS matcher strips the trailing root dot before applying regexp rules.
+        "regexp:^[^.]+$", "domain:localhost", "domain:localdomain", "domain:local",
+        "domain:lan", "domain:home.arpa"
     )
 
     fun dns(country: String?): JSONObject {

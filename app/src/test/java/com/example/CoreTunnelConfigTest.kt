@@ -112,11 +112,58 @@ class CoreTunnelConfigTest {
     @Test
     fun dnsOutboundForwardsNonAddressQueriesAndRejectsLocalNonIpQueries() {
         val dnsOut = BuiltInNetworkDefaults.supportingOutbounds().first { it.getString("tag") == "dns-out" }
-        val rules = dnsOut.getJSONObject("settings").getJSONArray("rules")
+        val settings = dnsOut.getJSONObject("settings")
+        val rules = settings.getJSONArray("rules")
         assertEquals("return", rules.getJSONObject(0).getString("action"))
         assertEquals("hijack", rules.getJSONObject(1).getString("action"))
+        assertEquals("1,28", rules.getJSONObject(1).getString("qType"))
         assertEquals("return", rules.getJSONObject(2).getString("action"))
+        assertEquals(3, rules.getJSONObject(2).getInt("rCode"))
         assertEquals("direct", rules.getJSONObject(rules.length() - 1).getString("action"))
+        assertEquals("tcp", settings.getString("network"))
+        assertEquals("proxy-out", dnsOut.getJSONObject("streamSettings")
+            .getJSONObject("sockopt").getString("dialerProxy"))
+    }
+
+    @Test
+    fun localDnsMatchesSingleLabelsAndSuffixesWithoutFallingBackToPublicResolvers() {
+        val dns = BuiltInNetworkDefaults.dns(null)
+        val servers = dns.getJSONArray("servers")
+        val local = servers.getJSONObject(0)
+        val domains = local.getJSONArray("domains")
+        val rules = (0 until domains.length()).map(domains::getString)
+        fun matchesLocal(name: String): Boolean {
+            val host = name.removeSuffix(".")
+            return rules.any { rule ->
+                when {
+                    rule.startsWith("regexp:") -> Regex(rule.removePrefix("regexp:")).matches(host)
+                    rule.startsWith("domain:") -> {
+                        val suffix = rule.removePrefix("domain:")
+                        host == suffix || host.endsWith(".$suffix")
+                    }
+                    else -> error("Unexpected DNS rule: $rule")
+                }
+            }
+        }
+
+        listOf("printer", "nas.", "workstation.local", "router.lan", "host.home.arpa")
+            .forEach { assertTrue(it, matchesLocal(it)) }
+        listOf("public.example", "notlocal.example", "fakehome.arpa")
+            .forEach { assertFalse(it, matchesLocal(it)) }
+        assertEquals("localhost", local.getString("address"))
+        assertTrue(local.getBoolean("skipFallback"))
+        assertTrue(local.getBoolean("finalQuery"))
+        val dnsOutbound = BuiltInNetworkDefaults.supportingOutbounds().first { it.getString("tag") == "dns-out" }
+        val nonAddressDomains = dnsOutbound.getJSONObject("settings").getJSONArray("rules")
+            .getJSONObject(2).getJSONArray("domain")
+        assertEquals(rules, (0 until nonAddressDomains.length()).map(nonAddressDomains::getString))
+
+        assertEquals("https://1.1.1.1/dns-query", servers.getJSONObject(1).getString("address"))
+        assertEquals("https://8.8.8.8/dns-query", servers.getJSONObject(2).getString("address"))
+        val firstRoute = BuiltInNetworkDefaults.routing(null).getJSONArray("rules").getJSONObject(0)
+        assertEquals("proxy-out", firstRoute.getString("outboundTag"))
+        assertEquals(listOf("connection-check", dns.getString("tag")),
+            firstRoute.getJSONArray("inboundTag").let { tags -> (0 until tags.length()).map(tags::getString) })
     }
 
 }
