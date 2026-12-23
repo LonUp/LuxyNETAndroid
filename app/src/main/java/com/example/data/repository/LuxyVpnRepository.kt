@@ -1,10 +1,12 @@
 package com.example.data.repository
 
 import androidx.room.withTransaction
-import com.example.core.AutomaticServerSelector
+import com.example.core.AutomaticServerSelector.SelectionPlan
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.ConfigurationHealthTracker
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
 import com.example.core.CountryDetector
 import com.example.core.GeoRulesEngine
 import com.example.core.LuxyBackupManager
@@ -235,7 +237,7 @@ class LuxyVpnRepository(
         db.subscriptionDao().setEnabledForConnection(id, enabled)
     }
 
-    suspend fun setManualConfigsEnabledForConnection(enabled: Boolean) {
+    suspend fun setManualConfigsEnabledForConnection(enabled: Boolean) = db.withTransaction {
         updateSettings { it.copy(manualConfigsEnabledForConnection = enabled) }
     }
 
@@ -341,7 +343,8 @@ class LuxyVpnRepository(
                 currentNetworkFingerprint = currentNetworkFingerprint(),
                 nowMs = now,
                 dismissedKeys = settings.dismissedCleanupKeys,
-                selectedProfileId = settings.activeProfileId
+                selectedProfileId = settings.selectedProfileId,
+                lastActiveProfileId = settings.activeProfileId
             )
             val targets = plan.groups.flatMap { it.items }.filter { current ->
                 val reviewed = requested[current.profile.id] ?: return@filter false
@@ -368,6 +371,7 @@ class LuxyVpnRepository(
             }
             val latestSettings = getSettings()
             if (latestSettings.activeProfileId != settings.activeProfileId ||
+                latestSettings.selectedProfileId != settings.selectedProfileId ||
                 latestSettings.dismissedCleanupKeys != settings.dismissedCleanupKeys ||
                 activeNodeId() != active
             ) return@withTransaction null
@@ -422,26 +426,27 @@ class LuxyVpnRepository(
     suspend fun purgeExpiredTrash(nowMs: Long = System.currentTimeMillis()): Int =
         db.deletedProfileBackupDao().deleteExpired(nowMs)
 
-    suspend fun removeDuplicateManualProfiles(activeNodeId: String? = null): DeletedBackupBatch? {
+    suspend fun removeDuplicateManualProfiles(activeNodeId: String? = null): DeletedBackupBatch? = db.withTransaction {
         val manual = db.serverProfileDao().getBySourceType(SourceType.MANUAL.name)
-        if (manual.size <= 1) return null
+        if (manual.size <= 1) return@withTransaction null
+        val settings = getSettings()
+        val protectedIds = ConnectionTargetResolver.protectedIds(activeNodeId, settings.selectedProfileId, settings.activeProfileId)
         val grouped = manual.groupBy { it.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(it) } }
         val duplicateIds = mutableListOf<String>()
         for ((_, group) in grouped) {
             if (group.size <= 1) continue
-            val keeper = group.sortedWith(
-                compareByDescending<ServerProfileEntity> { it.id == activeNodeId }
-                    .thenByDescending { HealthStatus.parse(it.healthStatus) == HealthStatus.WORKING }
-                    .thenByDescending { CountryConfidence.parse(it.countryConfidence) == CountryConfidence.VERIFIED }
-                    .thenByDescending { it.isPinned }
-                    .thenByDescending { it.isEnabled }
-                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
-                    .thenBy { it.createdAt }
-            ).first()
-            group.filter { it.id != keeper.id }.forEach { duplicateIds += it.id }
+            val keeper = protectedIds.firstNotNullOfOrNull { id -> group.firstOrNull { it.id == id } }
+                ?: group.sortedWith(
+                    compareByDescending<ServerProfileEntity> { HealthStatus.parse(it.healthStatus) == HealthStatus.WORKING }
+                        .thenByDescending { CountryConfidence.parse(it.countryConfidence) == CountryConfidence.VERIFIED }
+                        .thenByDescending { it.isPinned }
+                        .thenByDescending { it.isEnabled }
+                        .thenBy { it.latencyMs ?: Int.MAX_VALUE }
+                        .thenBy { it.createdAt }
+                ).first()
+            group.filter { it.id != keeper.id && it.id !in protectedIds }.forEach { duplicateIds += it.id }
         }
-        if (duplicateIds.isEmpty()) return null
-        return deleteProfilesWithBackup(duplicateIds, "Duplicate cleanup")
+        deleteProfilesWithBackup(duplicateIds, "Duplicate cleanup")
     }
 
     suspend fun reclassifyLegacyToManual(ids: List<String>) {
@@ -581,47 +586,61 @@ class LuxyVpnRepository(
         updateSettings { it.copy(activeProfileId = id) }
     }
 
-    suspend fun setSelectedCountry(code: String?) {
-        val normalized = ServerCountryResolver.normalizeCode(code)
-        updateSettings { it.copy(selectedCountryCode = normalized) }
+    internal suspend fun <T> withResolvedTarget(
+        target: ConnectionTarget?,
+        networkFingerprint: String,
+        previousActiveId: String? = null,
+        usePlan: (ConnectionTarget, SelectionPlan) -> T
+    ): T = db.withTransaction {
+        val settings = getSettings()
+        val chosen = target ?: ConnectionTarget.from(settings)
+        val (profiles, subscriptions) = readTargetLibrary(chosen)
+        val plan = ConnectionTargetResolver.resolve(
+            chosen, profiles, subscriptions, settings, networkFingerprint, previousActiveId ?: settings.activeProfileId
+        )
+        usePlan(chosen, plan)
     }
 
     /**
-     * Keeps eligibility stable against subscription replacement/disable until the switch takes
-     * ownership. Read the current manual-source setting in the same DataStore edit that selects.
+     * Keeps eligibility stable against library edits (including cleanup) until the selection takes
+     * ownership. Read the manual-source preference in the same DataStore edit that selects.
      */
-    internal suspend fun commitCountrySwitch(
-        country: String?,
+    internal suspend fun commitTargetSelection(
+        target: ConnectionTarget,
         networkFingerprint: String,
         stillCurrent: () -> Boolean,
-        onAccepted: (List<ServerProfileEntity>) -> Unit
-    ): AutomaticServerSelector.SelectionPlan? = db.withTransaction {
-        val profiles = getAllProfiles()
-        val subscriptions = getAllSubscriptions()
-        var plan: AutomaticServerSelector.SelectionPlan? = null
-        var previousCountry: String? = null
+        shouldCommit: (StabilitySettings, SelectionPlan) -> Boolean,
+        onCommitted: () -> Boolean
+    ): SelectionPlan? = db.withTransaction {
+        val (profiles, subscriptions) = readTargetLibrary(target)
+        var plan: SelectionPlan? = null
+        var previousTarget: ConnectionTarget? = null
         withContext(NonCancellable) {
             updateSettings { settings ->
                 if (!stillCurrent()) return@updateSettings settings
-                val latest = AutomaticServerSelector.buildPlan(
-                    profiles, subscriptions, settings.manualConfigsEnabledForConnection, country,
-                    settings.activeProfileId, networkFingerprint
-                )
+                val latest = ConnectionTargetResolver.resolve(target, profiles, subscriptions, settings, networkFingerprint)
                 plan = latest
-                previousCountry = settings.selectedCountryCode
-                if (latest is AutomaticServerSelector.SelectionPlan.Candidates) settings.copy(selectedCountryCode = country)
-                else settings
+                if (!shouldCommit(settings, latest)) return@updateSettings settings
+                previousTarget = ConnectionTarget.from(settings)
+                target.applyTo(settings)
             }
-            val accepted = plan as? AutomaticServerSelector.SelectionPlan.Candidates
-            if (accepted != null) {
-                if (stillCurrent()) onAccepted(accepted.ordered)
-                else updateSettings { settings ->
-                    if (settings.selectedCountryCode == country) settings.copy(selectedCountryCode = previousCountry)
-                    else settings
+            previousTarget?.let { previous ->
+                if (!stillCurrent() || !onCommitted()) {
+                    updateSettings { settings ->
+                        if (ConnectionTarget.from(settings) == target) previous.applyTo(settings) else settings
+                    }
+                    plan = null
                 }
             }
         }
         plan
+    }
+
+    private suspend fun readTargetLibrary(target: ConnectionTarget): Pair<List<ServerProfileEntity>, List<SubscriptionEntity>> {
+        if (target !is ConnectionTarget.Exact) return getAllProfiles() to getAllSubscriptions()
+        val profile = db.serverProfileDao().getById(target.profileId) ?: return emptyList<ServerProfileEntity>() to emptyList()
+        val source = profile.subscriptionId?.let { getSubscription(it) }
+        return listOf(profile) to listOfNotNull(source)
     }
 
     suspend fun setPinned(id: String, pinned: Boolean) {

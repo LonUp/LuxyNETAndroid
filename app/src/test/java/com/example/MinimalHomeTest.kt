@@ -22,6 +22,8 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -31,15 +33,21 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.core.CountryOption
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
+import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ConnectionSourceSummary
 import com.example.data.model.ConnectionState
 import com.example.data.model.TunnelTelemetry
 import com.example.ui.MinimalHome
+import com.example.ui.ExactTargetDisplay
+import com.example.ui.ServerTargetSwitchDialog
 import com.example.ui.theme.LuxyVpnTheme
 import java.io.File
 import java.util.Locale
@@ -71,6 +79,9 @@ class MinimalHomeTest {
         availableCountries: List<CountryOption> = emptyList(),
         countryCounts: Map<String, Int> = emptyMap(),
         selectedCountryAvailable: Boolean = true,
+        exactTarget: ExactTargetDisplay? = null,
+        exactProfiles: List<ServerProfileEntity> = emptyList(),
+        onSelectTarget: ((ConnectionTarget) -> Unit)? = null,
         onSelectCountry: (String?) -> Unit = {},
         onConfirmCountrySwitch: (String?) -> Unit = {},
         enabledSourceCount: Int = if (servers > 0) 1 else 0,
@@ -86,6 +97,7 @@ class MinimalHomeTest {
     ) {
         compose.setContent {
             var expandedDetails by remember { mutableStateOf(detailsExpanded) }
+            var pendingTarget by remember { mutableStateOf<ConnectionTarget?>(null) }
             val config = Configuration(LocalConfiguration.current).apply {
                 setLocale(Locale.forLanguageTag(language))
             }
@@ -111,8 +123,12 @@ class MinimalHomeTest {
                         availableCountries = availableCountries,
                         countryCounts = countryCounts,
                         selectedCountryAvailable = selectedCountryAvailable,
-                        onSelectCountry = onSelectCountry,
-                        onConfirmCountrySwitch = onConfirmCountrySwitch,
+                        exactTarget = exactTarget,
+                        exactProfiles = exactProfiles,
+                        onSelectTarget = onSelectTarget ?: { target ->
+                            if (state == ConnectionState.CONNECTED) pendingTarget = target
+                            else onSelectCountry((target as? ConnectionTarget.Country)?.code)
+                        },
                         enabledSourceCount = enabledSourceCount,
                         totalStoredCount = totalStoredCount,
                         connectionSources = connectionSources,
@@ -126,6 +142,16 @@ class MinimalHomeTest {
                             onToggleDetailsExpanded()
                         }
                     )
+                    pendingTarget?.let { target ->
+                        ServerTargetSwitchDialog(
+                            target, exactProfiles,
+                            onConfirm = {
+                                pendingTarget = null
+                                onConfirmCountrySwitch((target as? ConnectionTarget.Country)?.code)
+                            },
+                            onDismiss = { pendingTarget = null }
+                        )
+                    }
                 }
             }
         }
@@ -336,6 +362,58 @@ class MinimalHomeTest {
         )
         compose.onNodeWithText("Germany").assertIsDisplayed()
         compose.onNodeWithText("No servers available for the selected country").assertIsDisplayed()
+    }
+
+    @Test fun lockedExactTargetHidesEndpointAndCredentialsInPillAndSearchResults() {
+        val locked = ServerProfileEntity(
+            id = "locked", name = "vault.example.net:16443 private-pass",
+            address = "vault.example.net", port = 16443, uuidOrPassword = "private-pass", isLocked = true
+        )
+        val target = ConnectionTarget.Exact(locked.id)
+        render(exactTarget = ExactTargetDisplay(target, locked, null), exactProfiles = listOf(locked))
+        compose.onNodeWithText("Locked configuration").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Choose an exact server").performClick()
+        compose.onNodeWithText("Search servers").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Selected").assertIsDisplayed()
+        for (secret in listOf(locked.address, locked.port.toString(), locked.uuidOrPassword)) {
+            compose.onAllNodesWithText(secret, substring = true, useUnmergedTree = true).assertCountEquals(0)
+            compose.onAllNodesWithContentDescription(secret, substring = true, useUnmergedTree = true).assertCountEquals(0)
+        }
+    }
+
+    @Test fun unavailableExactTargetCanBeClearedEvenWhenTheLibraryIsEmpty() {
+        var target: ConnectionTarget? = null
+        render(
+            servers = 0,
+            exactTarget = ExactTargetDisplay(
+                ConnectionTarget.Exact("deleted"), null, ConnectionTargetResolver.UnavailableReason.MISSING
+            ),
+            onSelectTarget = { target = it }
+        )
+        compose.onNodeWithText("The selected server is no longer in your library.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Connect").assertIsNotEnabled()
+        compose.onNodeWithText("Use Automatic").performClick()
+        assertEquals(ConnectionTarget.Automatic, target)
+    }
+
+    @Test fun searchingAcrossEnabledSourcesSelectsTheExactProfileId() {
+        val german = ServerProfileEntity(
+            id = "de", name = "Berlin", address = "de.example.test", security = "TLS",
+            uuidOrPassword = "11111111-2222-3333-4444-555555555555", manualCountryCode = "DE"
+        )
+        val dutch = german.copy(
+            id = "nl", name = "Rotterdam", address = "nl.example.test",
+            manualCountryCode = "NL", subscriptionId = "work", sourceType = "SUBSCRIPTION", isPinned = true
+        )
+        var target: ConnectionTarget? = null
+        render(exactProfiles = listOf(german, dutch), onSelectTarget = { target = it })
+        compose.onNodeWithText("Automatic").performClick()
+        compose.onNodeWithText("Choose an exact server").performClick()
+        compose.onNodeWithText("Search servers").performTextInput("Rotterdam")
+        compose.onAllNodesWithText("Berlin").assertCountEquals(0)
+        compose.onNodeWithContentDescription("Preferred").assertIsDisplayed()
+        compose.onNode(hasText("Rotterdam") and hasContentDescription("Preferred")).performClick()
+        assertEquals(ConnectionTarget.Exact(dutch.id), target)
     }
 
     @Config(qualifiers = "fa-w360dp-h640dp")

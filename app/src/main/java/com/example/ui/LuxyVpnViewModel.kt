@@ -12,6 +12,9 @@ import com.example.core.AutomaticServerSelector
 import com.example.core.BackupExport
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
+import com.example.core.failureMessage
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
 import com.example.core.NetworkFingerprintProvider
@@ -45,11 +48,11 @@ import com.example.data.repository.BackupRepositoryHelper
 import com.example.data.repository.BackupRestoreSummary
 import com.example.data.repository.RestoreReconciliationException
 import com.example.vpn.TunnelManager
+import com.example.vpn.TargetChange
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -61,11 +64,13 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -113,24 +118,24 @@ class LuxyVpnViewModel internal constructor(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, telemetry.value.toHomeSnapshot())
 
-    val selectedCountryCode: StateFlow<String?> = settings
-        .map { it.selectedCountryCode }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val smartCleanupPlan: StateFlow<SmartCleanupPlan> = combine(
         allProfiles,
         subscriptions,
         telemetry.map { it.activeNode?.id }.distinctUntilChanged(),
-        settings.map { it.activeProfileId to it.dismissedCleanupKeys }.distinctUntilChanged(),
+        settings.distinctUntilChanged { old, new ->
+            old.activeProfileId == new.activeProfileId && old.selectedProfileId == new.selectedProfileId &&
+                old.dismissedCleanupKeys == new.dismissedCleanupKeys
+        },
         networkFingerprint
-    ) { all, subs, activeNodeId, (selectedProfileId, dismissedKeys), fingerprint ->
+    ) { all, subs, activeNodeId, current, fingerprint ->
         SmartCleanupAnalyzer.analyze(
             allProfiles = all,
             subscriptions = subs,
             activeNodeId = activeNodeId,
             currentNetworkFingerprint = fingerprint,
-            dismissedKeys = dismissedKeys,
-            selectedProfileId = selectedProfileId
+            dismissedKeys = current.dismissedCleanupKeys,
+            selectedProfileId = current.selectedProfileId,
+            lastActiveProfileId = current.activeProfileId
         )
     }
         .flowOn(Dispatchers.Default)
@@ -338,57 +343,52 @@ class LuxyVpnViewModel internal constructor(
     fun setAppForegrounded(foregrounded: Boolean) = tunnelManager.setAppForegrounded(foregrounded)
     fun retryVerification() = tunnelManager.retryVerification()
 
-    fun hasEligibleServersForSelectedCountry(): Boolean {
-        val country = selectedCountryCode.value
-        return eligibleProfiles.value.any { ServerCountryResolver.matches(it, country) }
-    }
-
-    fun selectCountry(countryCode: String?) {
-        val target = ServerCountryResolver.normalizeCode(countryCode)
-        viewModelScope.launch {
-            if (!operation.tryLock()) {
-                showNotice("Wait for the current operation to finish")
-                return@launch
-            }
-            try {
-                val state = telemetry.value.connectionState
-                if (state != ConnectionState.DISCONNECTED && state != ConnectionState.ERROR) return@launch
-                repository.setSelectedCountry(target)
-            } finally {
-                operation.unlock()
-            }
+    internal fun targetPreflightFailure(): String? {
+        val current = settings.value
+        return when (val target = ConnectionTarget.from(current)) {
+            ConnectionTarget.Automatic -> null
+            is ConnectionTarget.Country -> if (eligibleProfiles.value.any { ServerCountryResolver.matches(it, target.code) }) {
+                null
+            } else AutomaticServerSelector.SelectionPlan.NoServersForCountry(target.code).failureMessage
+            is ConnectionTarget.Exact -> ConnectionTargetResolver.exactUnavailableReason(
+                allProfiles.value.firstOrNull { it.id == target.profileId }, subscriptions.value,
+                current.manualConfigsEnabledForConnection
+            )?.let { ConnectionTargetResolver.EXACT_UNAVAILABLE }
         }
     }
 
-    fun switchCountryAndReconnect(countryCode: String?) {
-        val target = ServerCountryResolver.normalizeCode(countryCode)
-        viewModelScope.launch {
-            if (_isSelectingFastestServer.value) {
-                selectionJob?.cancelAndJoin()
-            }
-            if (!operation.tryLock()) {
-                showNotice("Wait for the current operation to finish")
-                return@launch
-            }
-            _isSelectingFastestServer.value = true
-            selectionJob = currentCoroutineContext()[Job]
+    internal data class PendingTargetSwitch(val target: ConnectionTarget, val requestId: Long)
+
+    private val _pendingTargetSwitch = MutableStateFlow<PendingTargetSwitch?>(null)
+    internal val pendingTargetSwitch = _pendingTargetSwitch.asStateFlow()
+
+    internal fun requestTarget(target: ConnectionTarget): Job {
+        dismissTargetSwitch()
+        return changeTarget(target)
+    }
+
+    internal fun dismissTargetSwitch() { _pendingTargetSwitch.value = null }
+
+    internal fun confirmTargetSwitch(): Job? {
+        val pending = _pendingTargetSwitch.getAndUpdate { null } ?: return null
+        return changeTarget(pending.target, pending.requestId)
+    }
+
+    private fun changeTarget(target: ConnectionTarget, confirmedRequest: Long? = null): Job = viewModelScope.launch {
+        operation.withLock {
+            val request = confirmedRequest ?: tunnelManager.currentRequestId()
             try {
-                when (val plan = tunnelManager.switchCountryAndConnect(target, tunnelManager.currentRequestId())) {
-                    null -> Unit
-                    is AutomaticServerSelector.SelectionPlan.Candidates -> _sourceChangePendingReconnect.value = false
-                    else -> showNotice(planFailureMessage(plan))
+                when (val change = tunnelManager.changeTarget(target, request, reconnectConfirmed = confirmedRequest != null)) {
+                    TargetChange.Applied -> _sourceChangePendingReconnect.value = false
+                    TargetChange.ConfirmReconnect -> _pendingTargetSwitch.value = PendingTargetSwitch(target, request)
+                    TargetChange.Superseded -> if (confirmedRequest != null) showNotice("Selected location changed. Try again")
+                    is TargetChange.Unavailable -> change.plan.failureMessage?.let(::showNotice)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (reportSettingsFailure(failure)) return@launch
                 showNotice("Could not select a server. Try again")
-            } finally {
-                if (selectionJob == currentCoroutineContext()[Job]) {
-                    selectionJob = null
-                }
-                _isSelectingFastestServer.value = false
-                operation.unlock()
             }
         }
     }
@@ -413,40 +413,18 @@ class LuxyVpnViewModel internal constructor(
 
     /** Completes a connect request without treating a late callback as a disconnect. */
     fun connectIfIdle() {
-        val startingSession = telemetry.value
+        val startingState = telemetry.value.connectionState
         if (_isSelectingFastestServer.value ||
-            (startingSession.connectionState != ConnectionState.DISCONNECTED &&
-                startingSession.connectionState != ConnectionState.ERROR)
+            (startingState != ConnectionState.DISCONNECTED && startingState != ConnectionState.ERROR)
         ) return
         if (!operation.tryLock()) return
+        val request = tunnelManager.currentRequestId()
         _isSelectingFastestServer.value = true
         selectionJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val currentSettings = repository.getConnectionSettings()
-                val selectedCountry = currentSettings.selectedCountryCode
-                val all = repository.getAllProfiles()
-                val subs = repository.getAllSubscriptions()
-                val netFp = NetworkFingerprintProvider.current(app)
-                val plan = AutomaticServerSelector.buildPlan(
-                    allProfiles = all,
-                    subscriptions = subs,
-                    manualConfigsEnabled = currentSettings.manualConfigsEnabledForConnection,
-                    selectedCountryCode = selectedCountry,
-                    previousActiveId = currentSettings.activeProfileId,
-                    currentNetworkFingerprint = netFp
-                )
-                val candidates = when (plan) {
-                    is AutomaticServerSelector.SelectionPlan.Candidates -> plan.ordered
-                    else -> {
-                        showNotice(planFailureMessage(plan))
-                        return@launch
-                    }
-                }
-                selectAndConnect(
-                    candidates = candidates,
-                    selectedCountry = selectedCountry,
-                    startingSession = startingSession
-                )
+                val plan = tunnelManager.connectSelectedTargetIfIdle(request) ?: return@launch
+                val failure = plan.failureMessage
+                if (failure != null) showNotice(failure) else _sourceChangePendingReconnect.value = false
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -462,62 +440,10 @@ class LuxyVpnViewModel internal constructor(
         }
     }
 
-    private suspend fun selectAndConnect(
-        candidates: List<ServerProfileEntity>,
-        selectedCountry: String?,
-        startingSession: TunnelTelemetry
-    ) {
-        currentCoroutineContext().ensureActive()
-        val currentSettings = repository.getConnectionSettings()
-        if (currentSettings.selectedCountryCode != selectedCountry) {
-            showNotice("Selected location changed. Try again")
-            return
-        }
-        val enabledSubIds = repository.getAllSubscriptions()
-            .asSequence()
-            .filter { it.isEnabledForConnection }
-            .map { it.id }
-            .toSet()
-        val manualEnabled = currentSettings.manualConfigsEnabledForConnection
-        val currentById = repository.getAllProfiles().associateBy { it.id }
-
-        // Selector order already prefers a recent success over untested and cooled-down servers.
-        // A TCP handshake is not proxy connectivity, so it must not delay or reorder the attempt.
-        val eligible = candidates.mapNotNull { profile ->
-            currentById[profile.id]?.takeIf { current ->
-                current.isEnabled &&
-                    ClientPolicy.isSupported(current) &&
-                    AutomaticServerSelector.isProfileFromEnabledSource(current, enabledSubIds, manualEnabled) &&
-                    ServerCountryResolver.matches(current, selectedCountry)
-            }
-        }
-        if (eligible.isEmpty()) {
-            showNotice("Server list changed. Try again")
-            return
-        }
-        currentCoroutineContext().ensureActive()
-        if (!sameSession(startingSession, telemetry.value)) return
-        _sourceChangePendingReconnect.value = false
-        if (!tunnelManager.connectCandidates(eligible, selectedCountry)) showNotice(RESTORE_BUSY)
-    }
-
     private fun reportSettingsFailure(failure: Exception): Boolean {
         if (failure !is SettingsUnavailableException && failure !is RestoreReconciliationException) return false
         showNotice(checkNotNull(failure.message))
         return true
-    }
-
-    private fun planFailureMessage(plan: AutomaticServerSelector.SelectionPlan): String = when (plan) {
-        AutomaticServerSelector.SelectionPlan.EmptyLibrary -> "Import a supported server first"
-        AutomaticServerSelector.SelectionPlan.NoSourcesEnabled ->
-            "All connection sources are disabled. Enable at least one source in Subscriptions"
-        AutomaticServerSelector.SelectionPlan.AllConfigsDisabled ->
-            "All configurations in enabled sources are disabled"
-        AutomaticServerSelector.SelectionPlan.NoSupportedConfigs ->
-            "No supported configurations in enabled sources"
-        is AutomaticServerSelector.SelectionPlan.NoServersForCountry ->
-            "No servers available for the selected country"
-        is AutomaticServerSelector.SelectionPlan.Candidates -> ""
     }
 
     fun setSubscriptionEnabledForConnection(id: String, enabled: Boolean) {
@@ -972,11 +898,6 @@ class LuxyVpnViewModel internal constructor(
             operation.unlock()
         }
     }
-
-    private fun sameSession(before: TunnelTelemetry, after: TunnelTelemetry): Boolean =
-        before.connectionState == after.connectionState &&
-            before.activeNode?.id == after.activeNode?.id &&
-            before.connectedAtElapsedMs == after.connectedAtElapsedMs
 
     private fun TunnelTelemetry.toHomeSnapshot(): TunnelTelemetry = TunnelTelemetry(
         connectionState = connectionState,

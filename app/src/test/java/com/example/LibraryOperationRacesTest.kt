@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
 import android.app.Application
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -164,6 +166,7 @@ class LibraryOperationRacesTest {
             val selected = profile("selected")
             db.serverProfileDao().upsertAll(listOf(oldActive, selected))
             repository.setActiveProfile(oldActive.id)
+            repository.updateSettings(ConnectionTarget.Exact(oldActive.id)::applyTo)
             val firstEdit = AtomicBoolean(true)
             val reconciling = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
@@ -185,6 +188,12 @@ class LibraryOperationRacesTest {
             assertEquals(1, pending.await().subscriptions)
             assertNull(db.serverProfileDao().getById(oldActive.id))
             assertEquals(selected.id, repository.getSettings().activeProfileId)
+            assertEquals(oldActive.id, repository.getSettings().selectedProfileId)
+            val plan = repository.withResolvedTarget(null, "wifi:test") { target, plan ->
+                assertEquals(ConnectionTarget.Exact(oldActive.id), target)
+                plan
+            }
+            assertEquals(ConnectionTargetResolver.ExactUnavailable(ConnectionTargetResolver.UnavailableReason.MISSING), plan)
         }
     }
 
@@ -198,6 +207,7 @@ class LibraryOperationRacesTest {
             val document = backup(profiles = listOf(profile), settings = settings)
             val locales = mutableListOf<String>()
             val repository = LuxyVpnRepository(db, store) { locales += it }
+            repository.updateSettings(ConnectionTarget.Exact("device-local")::applyTo)
             prefs.beforeUpdate = { throw IOException("Injected DataStore write failure") }
 
             val result = repository.restoreBackup(document, passphrase, CountryDetector())
@@ -205,6 +215,7 @@ class LibraryOperationRacesTest {
             val committed = db.serverProfileDao().getAll().single()
             assertEquals(profile.id, committed.id)
             assertNull(repository.getSettings().selectedCountryCode)
+            assertEquals("device-local", repository.getSettings().selectedProfileId)
             assertTrue(locales.isEmpty())
 
             prefs.beforeUpdate = {}
@@ -217,6 +228,7 @@ class LibraryOperationRacesTest {
             val restored = restarted.getConnectionSettings()
             restarted.reconcilePendingRestore()
             assertEquals("DE", restored.selectedCountryCode)
+            assertNull(restored.selectedProfileId)
             assertEquals("en", restored.language)
             assertEquals(profile.id, restored.activeProfileId)
             assertEquals(listOf("en"), locales)
@@ -247,7 +259,7 @@ class LibraryOperationRacesTest {
             val automatic = async(start = CoroutineStart.UNDISPATCHED) { manager.startAlwaysOnIfIdle() }
             try {
                 assertFalse(automatic.isCompleted)
-                assertFalse(manager.connectCandidates(listOf(decoy), "US"))
+                assertFalse(manager.connectCandidates(listOf(decoy), ConnectionTarget.Country("US")))
                 assertEquals(0L, manager.currentRequestId())
                 assertEquals(ConnectionState.DISCONNECTED, manager.telemetry.value.connectionState)
             } finally {

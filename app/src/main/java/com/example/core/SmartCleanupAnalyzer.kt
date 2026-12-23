@@ -68,21 +68,22 @@ object SmartCleanupAnalyzer {
         currentNetworkFingerprint: String? = null,
         nowMs: Long = System.currentTimeMillis(),
         dismissedKeys: Set<String> = emptySet(),
-        selectedProfileId: String? = null
+        selectedProfileId: String? = null,
+        lastActiveProfileId: String? = null
     ): SmartCleanupPlan {
         if (allProfiles.isEmpty()) return SmartCleanupPlan(groups = emptyList(), totalSuggested = 0)
 
         val existingSubIds = subscriptions.mapTo(HashSet()) { it.id }
         val claimed = HashSet<String>(allProfiles.size)
-        claimed += setOfNotNull(activeNodeId, selectedProfileId)
+        val protectedIds = ConnectionTargetResolver.protectedIds(activeNodeId, selectedProfileId, lastActiveProfileId)
+        claimed += protectedIds
 
         val suggestions = LinkedHashMap<SmartCleanupCategory, MutableList<SmartCleanupItem>>()
         for (category in CATEGORY_ORDER) suggestions[category] = mutableListOf()
 
         collectDuplicates(
             allProfiles = allProfiles,
-            activeNodeId = activeNodeId,
-            selectedProfileId = selectedProfileId,
+            protectedIds = protectedIds,
             claimed = claimed,
             out = suggestions.getValue(SmartCleanupCategory.DUPLICATES)
         )
@@ -131,8 +132,7 @@ object SmartCleanupAnalyzer {
      */
     private fun collectDuplicates(
         allProfiles: List<ServerProfileEntity>,
-        activeNodeId: String?,
-        selectedProfileId: String?,
+        protectedIds: Set<String>,
         claimed: MutableSet<String>,
         out: MutableList<SmartCleanupItem>
     ) {
@@ -149,8 +149,7 @@ object SmartCleanupAnalyzer {
             val byFingerprint = profiles.groupBy { ConfigFingerprint.compute(it) }
             for (group in byFingerprint.values) {
                 if (group.size <= 1) continue
-                val keeper = group.firstOrNull { it.id == activeNodeId }
-                    ?: group.firstOrNull { it.id == selectedProfileId }
+                val keeper = protectedIds.firstNotNullOfOrNull { id -> group.firstOrNull { it.id == id } }
                     ?: group.sortedWith(KEEPER_ORDER).first()
                 for (profile in group) {
                     if (profile.id == keeper.id) continue

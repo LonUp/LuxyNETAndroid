@@ -150,6 +150,10 @@ class MainActivity : ComponentActivity() {
             viewModel.toggleConnect()
             return
         }
+        viewModel.targetPreflightFailure()?.let {
+            viewModel.showNotice(it)
+            return
+        }
         if (viewModel.profiles.value.isEmpty()) return
         if (viewModel.connectionSources.value.none { it.isEnabledForConnection }) {
             viewModel.showNotice("All connection sources are disabled. Enable at least one source in Subscriptions")
@@ -157,10 +161,6 @@ class MainActivity : ComponentActivity() {
         }
         if (viewModel.eligibleProfiles.value.isEmpty()) {
             viewModel.connectIfIdle()
-            return
-        }
-        if (!viewModel.hasEligibleServersForSelectedCountry()) {
-            viewModel.showNotice("No servers available for the selected country")
             return
         }
         val permission = viewModel.prepareVpnIntent()

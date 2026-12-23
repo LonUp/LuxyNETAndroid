@@ -55,7 +55,7 @@ class CountrySelectionBehaviorTest {
         val usName = ServerCountryResolver.displayName("US", locale)
         runBlocking {
             app.repository.getAllProfiles().forEach { app.repository.deleteProfile(it.id) }
-            app.repository.setSelectedCountry(null)
+            app.repository.updateSettings { it.copy(selectedCountryCode = null) }
             app.repository.saveProfiles(
                 listOf(
                     profile("us1", "🇺🇸 United States 1"),

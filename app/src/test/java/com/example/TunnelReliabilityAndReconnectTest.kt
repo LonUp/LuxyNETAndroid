@@ -12,6 +12,9 @@ import androidx.test.core.app.ApplicationProvider
 import android.net.LinkAddress
 import android.net.LinkProperties
 import com.example.core.ExitCountryVerifier
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
+import com.example.core.AutomaticServerSelector.SelectionPlan
 import com.example.core.VpnMode
 import com.example.core.VpnPosture
 import com.example.core.TunnelLeakChecker
@@ -189,7 +192,7 @@ class TunnelReliabilityAndReconnectTest {
     ): Long {
         enqueueCheck()
         enqueueExit()
-        tunnelManager.connectCandidates(profiles, selectedCountryCode)
+        tunnelManager.connectCandidates(profiles, ConnectionTarget.country(selectedCountryCode))
         val attempt = awaitServiceStart(tunnelManager)
         assertEquals(profiles.first().id, tunnelManager.telemetry.value.activeNode?.id)
         tunnelManager.onTunnelEstablished(attempt, readMode)
@@ -224,6 +227,80 @@ class TunnelReliabilityAndReconnectTest {
         assertEquals(VerificationState.VERIFIED, tm.telemetry.value.verificationState)
         assertTrue(tm.telemetry.value.reconnectAttempt > 0)
         assertEquals(ErrorCategory.NONE, tm.telemetry.value.lastErrorCategory)
+    }
+
+    @Test
+    fun alwaysOnUsesExactAndExhaustsRecoveryOnThatServerAlone() = runBlocking {
+        val selected = profile("only-exact")
+        val sibling = profile("preferred-sibling").copy(isPinned = true)
+        saveProfiles(sibling, selected)
+        repository.updateSettings(ConnectionTarget.Exact(selected.id)::applyTo)
+        val tm = createManager()
+        enqueueCheck()
+        enqueueExit()
+        checkNotNull(tm.onAlwaysOnStart()).join()
+        var attempt = awaitServiceStart(tm)
+        assertEquals(selected.id, tm.telemetry.value.activeNode?.id)
+        tm.onTunnelEstablished(attempt)
+        withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
+
+        repeat(5) {
+            tm.onTunnelFailed(attempt, "Remote server refused connection")
+            val retry = awaitServiceStart(tm)
+            assertTrue(retry > attempt)
+            attempt = retry
+            assertEquals(selected.id, tm.telemetry.value.activeNode?.id)
+            assertEquals(it + 1, tm.telemetry.value.reconnectAttempt)
+        }
+        tm.onTunnelFailed(attempt, "Remote server refused connection")
+        withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.ERROR } }
+        assertTrue(serviceStarts.tryReceive().isFailure)
+        assertEquals(selected.id, repository.getSettings().selectedProfileId)
+    }
+
+    @Test
+    fun selectingTheLiveExactServerKeepsTheAttemptAndRevalidationProtectsTheHealthyTunnel() = runBlocking {
+        val live = profile("live-exact")
+        val other = profile("other-exact")
+        saveProfiles(live, other)
+        val tm = createManager()
+        val attempt = connectAndVerify(tm, listOf(live, other))
+        val request = tm.currentRequestId()
+        assertEquals(TargetChange.Applied, tm.changeTarget(ConnectionTarget.Exact(live.id), request))
+        assertEquals(live.id, repository.getSettings().selectedProfileId)
+        assertEquals(TargetChange.ConfirmReconnect, tm.changeTarget(ConnectionTarget.Exact(other.id), request))
+        repository.setProfileEnabled(other.id, false)
+        assertEquals(
+            TargetChange.Unavailable(ConnectionTargetResolver.ExactUnavailable(ConnectionTargetResolver.UnavailableReason.DISABLED)),
+            tm.changeTarget(ConnectionTarget.Exact(other.id), request, reconnectConfirmed = true)
+        )
+        assertEquals(live.id, repository.getSettings().selectedProfileId)
+        assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
+        assertEquals(attempt, tm.currentAttemptId())
+        assertEquals(request, tm.currentRequestId())
+        assertTrue(serviceStarts.tryReceive().isFailure)
+
+        repository.setProfileEnabled(live.id, false)
+        assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
+        repository.setProfileEnabled(other.id, true)
+        tm.onTunnelFailed(attempt, "Connection timed out")
+        val failed = withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.ERROR } }
+        assertEquals(ConnectionTargetResolver.EXACT_UNAVAILABLE, failed.lastError)
+        assertTrue(serviceStarts.tryReceive().isFailure)
+    }
+
+    @Test
+    fun alwaysOnWithDeletedExactServerDoesNotStartASibling() = runBlocking {
+        val selected = profile("deleted")
+        saveProfiles(selected, profile("still-available"))
+        repository.updateSettings(ConnectionTarget.Exact(selected.id)::applyTo)
+        repository.deleteProfile(selected.id)
+        val tm = createManager()
+        checkNotNull(tm.onAlwaysOnStart()).join()
+        assertEquals(ConnectionState.ERROR, tm.telemetry.value.connectionState)
+        assertEquals(ConnectionTargetResolver.EXACT_UNAVAILABLE, tm.telemetry.value.lastError)
+        assertEquals(selected.id, repository.getSettings().selectedProfileId)
+        assertTrue(serviceStarts.tryReceive().isFailure)
     }
 
     @Test
@@ -281,7 +358,7 @@ class TunnelReliabilityAndReconnectTest {
         val us = profile("connected-us", "US")
         val de = profile("about-to-disappear")
         saveProfiles(us, de)
-        repository.setSelectedCountry("US")
+        repository.updateSettings(ConnectionTarget.Country("US")::applyTo)
         val tm = createManager(geoIpLookup = { "US" })
         val attempt = connectAndVerify(tm, listOf(us), "US")
         assertTrue(repository.getAllProfiles().any { it.id == de.id })
@@ -298,13 +375,15 @@ class TunnelReliabilityAndReconnectTest {
         try {
             withTimeout(5_000) { deleting.await() }
             val switch = async(start = CoroutineStart.UNDISPATCHED) {
-                tm.switchCountryAndConnect("DE", tm.currentRequestId())
+                tm.changeTarget(ConnectionTarget.Country("DE"), tm.currentRequestId(), reconnectConfirmed = true)
             }
             assertFalse(switch.isCompleted)
             release.complete(Unit)
             withTimeout(5_000) { refresh.await() }
-            assertTrue(withTimeout(5_000) { switch.await() } is
-                com.example.core.AutomaticServerSelector.SelectionPlan.NoServersForCountry)
+            assertEquals(
+                TargetChange.Unavailable(SelectionPlan.NoServersForCountry("DE")),
+                withTimeout(5_000) { switch.await() }
+            )
             assertEquals("US", repository.getSettings().selectedCountryCode)
             assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
             assertEquals(us.id, tm.telemetry.value.activeNode?.id)
@@ -482,7 +561,7 @@ class TunnelReliabilityAndReconnectTest {
 
         tm.onTunnelFailed(initialAttempt, "connection timed out")
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.FAILOVER }
-        tm.connectCandidates(listOf(second), selectedCountryCode = "DE")
+        tm.connectCandidates(listOf(second), ConnectionTarget.Country("DE"))
         awaitUntil {
             tm.currentAttemptId() > initialAttempt &&
                 tm.telemetry.value.activeNode?.id == second.id &&
@@ -676,7 +755,7 @@ class TunnelReliabilityAndReconnectTest {
 
         enqueueCheck()
         enqueueExit()
-        tm.connectCandidates(listOf(first), "DE")
+        tm.connectCandidates(listOf(first), ConnectionTarget.Country("DE"))
         val attempt = awaitStart("verified startup", first.id)
         tm.onTunnelEstablished(attempt) { VpnMode(alwaysOnEnabled = true, lockdownEnabled = true) }
         withTimeout(5_000) { dnsEntered.receive() }
@@ -705,7 +784,7 @@ class TunnelReliabilityAndReconnectTest {
 
         tm.disconnectAndAwait("switch test profile")
         enqueueCheck(code = 500)
-        tm.connectCandidates(listOf(failed), null)
+        tm.connectCandidates(listOf(failed))
         val failedAttempt = awaitStart("failed startup", failed.id)
         assertTrue("failed startup: new service attempt", failedAttempt > attempt)
         tm.onTunnelEstablished(failedAttempt)
@@ -722,7 +801,7 @@ class TunnelReliabilityAndReconnectTest {
 
         enqueueCheck()
         enqueueExit(country = null)
-        tm.connectCandidates(listOf(node), selectedCountryCode = "DE")
+        tm.connectCandidates(listOf(node), ConnectionTarget.Country("DE"))
         tm.onTunnelEstablished(awaitServiceStart(tm))
         awaitUntil { tm.telemetry.value.connectionState == ConnectionState.CONNECTED }
 
@@ -826,7 +905,7 @@ class TunnelReliabilityAndReconnectTest {
 
         enqueueCheck()
         enqueueExit("NL")
-        tm.connectCandidates(listOf(wrong, next), selectedCountryCode = "DE")
+        tm.connectCandidates(listOf(wrong, next), ConnectionTarget.Country("DE"))
         val wrongAttempt = awaitServiceStart(tm)
         tm.onTunnelEstablished(wrongAttempt)
 

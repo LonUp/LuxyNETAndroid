@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import com.example.core.ConnectionTarget
 import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -123,7 +124,7 @@ class TunnelManagerExitVerificationTest {
         val c3 = node("c3", "🇩🇪 Real DE", "DE", CountryConfidence.ESTIMATED)
         repository.saveProfiles(listOf(c1, c2, c3))
 
-        tm.connectCandidates(listOf(c1, c2, c3), selectedCountryCode = "DE")
+        tm.connectCandidates(listOf(c1, c2, c3), ConnectionTarget.Country("DE"))
         awaitUntil { tm.telemetry.value.activeNode?.id == "c1" && tm.currentAttemptId() > 0L }
         val a1 = tm.currentAttemptId()
         tm.onTunnelEstablished(a1)
@@ -138,7 +139,7 @@ class TunnelManagerExitVerificationTest {
         assertEquals(c2.id, tm.telemetry.value.activeNode?.id)
         assertEquals(com.example.data.model.VerificationState.INCONCLUSIVE, tm.telemetry.value.verificationState)
         tm.disconnectAndAwait("start separately with a matching exit")
-        tm.connectCandidates(listOf(c3), selectedCountryCode = "DE")
+        tm.connectCandidates(listOf(c3), ConnectionTarget.Country("DE"))
         awaitUntil { tm.telemetry.value.activeNode?.id == c3.id && tm.currentAttemptId() > a2 }
         tm.onTunnelEstablished(tm.currentAttemptId())
 
@@ -194,7 +195,7 @@ class TunnelManagerExitVerificationTest {
         val unknown = node("u1", "Unlabeled", null, CountryConfidence.UNKNOWN)
         repository.saveProfiles(listOf(unknown))
 
-        tm.connectCandidates(listOf(unknown), selectedCountryCode = null)
+        tm.connectCandidates(listOf(unknown))
         awaitUntil { tm.telemetry.value.activeNode?.id == "u1" && tm.currentAttemptId() > 0L }
         tm.onTunnelEstablished(tm.currentAttemptId())
 

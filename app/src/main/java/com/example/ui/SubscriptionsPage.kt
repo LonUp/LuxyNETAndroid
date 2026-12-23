@@ -182,7 +182,12 @@ fun SubscriptionsPage(
     onExportBackup: (passphrase: String) -> Unit = {},
     onRequestRestoreBackup: () -> Unit = {},
     onDismissCleanupSuggestions: (List<SmartCleanupItem>) -> Unit = {},
-    networkFingerprint: String = ""
+    networkFingerprint: String = "",
+    eligibleProfiles: List<ServerProfileEntity> = emptyList(),
+    allProfiles: List<ServerProfileEntity> = emptyList(),
+    selectedProfileId: String? = null,
+    targetSelectionEnabled: Boolean = true,
+    onSelectExact: ((String) -> Unit)? = null
 ) {
     val colors = LocalLuxyColors.current
     val locale = LocalConfiguration.current.locales[0]
@@ -196,6 +201,8 @@ fun SubscriptionsPage(
     var showCleanupSheet by rememberSaveable { mutableStateOf(false) }
     var showBackupSheet by rememberSaveable { mutableStateOf(false) }
     var showExportDialog by rememberSaveable { mutableStateOf(false) }
+    var serverListId by rememberSaveable { mutableStateOf<String?>(null) }
+    val eligibleIds = remember(eligibleProfiles) { eligibleProfiles.mapTo(HashSet()) { it.id } }
     val subscriptionNames = remember(subscriptions) {
         buildMap(subscriptions.size) { subscriptions.forEach { put(it.id, it.name) } }
     }
@@ -248,7 +255,9 @@ fun SubscriptionsPage(
             onRestoreTrash = onRestoreTrash,
             onPermanentlyDeleteTrash = onPermanentlyDeleteTrash,
             onDismissCleanupSuggestions = onDismissCleanupSuggestions,
-            networkFingerprint = networkFingerprint
+            networkFingerprint = networkFingerprint,
+            canSelectExact = { targetSelectionEnabled && it in eligibleIds },
+            onSelectExact = onSelectExact
         )
         return
     }
@@ -547,7 +556,8 @@ fun SubscriptionsPage(
                             },
                             onRefresh = { if (enabled) onRefresh(subscription.id) },
                             onEdit = { if (enabled) editingId = subscription.id },
-                            onDelete = { if (enabled) deletingId = subscription.id }
+                            onDelete = { if (enabled) deletingId = subscription.id },
+                            onBrowseServers = onSelectExact?.let { { serverListId = subscription.id } }
                         )
                     }
                 }
@@ -573,6 +583,23 @@ fun SubscriptionsPage(
                 }
             }
         }
+    }
+
+    val sourceId = serverListId
+    if (sourceId != null && onSelectExact != null && subscriptions.any { it.id == sourceId }) {
+        val sourceProfiles = remember(allProfiles, sourceId) { allProfiles.filter { it.subscriptionId == sourceId } }
+        SubscriptionServerTargetSheet(
+            profiles = sourceProfiles,
+            subscriptionNames = subscriptionNames,
+            selectedProfileId = selectedProfileId,
+            networkFingerprint = networkFingerprint,
+            enabledIds = if (targetSelectionEnabled) eligibleIds else emptySet(),
+            onSelect = { id ->
+                serverListId = null
+                onSelectExact(id)
+            },
+            onDismiss = { serverListId = null }
+        )
     }
 
     if (showAddSheet) {
@@ -808,7 +835,8 @@ private fun SubscriptionCard(
     onToggleConnection: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onBrowseServers: (() -> Unit)?
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val colors = LocalLuxyColors.current
@@ -1135,6 +1163,11 @@ private fun SubscriptionCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant
                         )
+                    }
+                    if (onBrowseServers != null) {
+                        TextButton(onClick = onBrowseServers, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.target_browse_subscription))
+                        }
                     }
                     if (!subscription.lastError.isNullOrBlank()) {
                         Text(

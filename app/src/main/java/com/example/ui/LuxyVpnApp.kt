@@ -34,11 +34,7 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,14 +80,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
 import com.example.core.CountryOption
 import com.example.core.ServerCountryResolver
+import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ConnectionSourceSummary
 import com.example.data.model.ConnectionState
 import com.example.data.model.SourceType
@@ -122,6 +120,11 @@ fun LuxyVpnApp(
     val state = homeTelemetry.connectionState
     val activeNode = homeTelemetry.activeNode
     val eligibleProfiles by viewModel.eligibleProfiles.collectAsStateWithLifecycle()
+    val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
+    val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val networkFingerprint by viewModel.networkFingerprint.collectAsStateWithLifecycle()
+    val pendingTargetSwitch by viewModel.pendingTargetSwitch.collectAsStateWithLifecycle()
     val sourceChangePendingReconnect by viewModel.sourceChangePendingReconnect.collectAsStateWithLifecycle()
     val importing by viewModel.isImporting.collectAsStateWithLifecycle()
     val selecting by viewModel.isSelectingFastestServer.collectAsStateWithLifecycle()
@@ -138,19 +141,24 @@ fun LuxyVpnApp(
         snackbar.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
         if (viewModel.uiNotice.value == message) viewModel.clearUiNotice()
     }
+    pendingTargetSwitch?.let { pending ->
+        ServerTargetSwitchDialog(
+            target = pending.target,
+            profiles = allProfiles,
+            onConfirm = { viewModel.confirmTargetSwitch() },
+            onDismiss = viewModel::dismissTargetSwitch
+        )
+    }
 
     if (showSubscriptions) {
-        val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
         val manualProfiles by viewModel.manualProfiles.collectAsStateWithLifecycle()
         val manualCounts by viewModel.manualCounts.collectAsStateWithLifecycle()
         val deletedBackups by viewModel.deletedBackups.collectAsStateWithLifecycle()
         val lastDeletedBatch by viewModel.lastDeletedBatch.collectAsStateWithLifecycle()
         val isRetesting by viewModel.isRetesting.collectAsStateWithLifecycle()
         val retestProgress by viewModel.retestProgress.collectAsStateWithLifecycle()
-        val settings by viewModel.settings.collectAsStateWithLifecycle()
         val smartCleanupPlan by viewModel.smartCleanupPlan.collectAsStateWithLifecycle()
         val trashEntries by viewModel.trashEntries.collectAsStateWithLifecycle()
-        val networkFingerprint by viewModel.networkFingerprint.collectAsStateWithLifecycle()
         val pageEligibleCounts = remember(subscriptions, eligibleProfiles) {
             buildMap {
                 subscriptions.forEach { put(it.id, 0) }
@@ -221,13 +229,27 @@ fun LuxyVpnApp(
             onExportBackup = onExportBackup,
             onRequestRestoreBackup = onRequestRestoreBackup,
             onDismissCleanupSuggestions = viewModel::dismissCleanupSuggestions,
-            networkFingerprint = networkFingerprint
+            networkFingerprint = networkFingerprint,
+            eligibleProfiles = eligibleProfiles,
+            allProfiles = allProfiles,
+            selectedProfileId = settings.selectedProfileId,
+            targetSelectionEnabled = !importing && !permissionPending && state != ConnectionState.DISCONNECTING,
+            onSelectExact = { viewModel.requestTarget(ConnectionTarget.Exact(it)) }
         )
         return
     }
 
-    val selectedCountryCode by viewModel.selectedCountryCode.collectAsStateWithLifecycle()
-    val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
+    val selectedCountryCode = settings.selectedCountryCode
+    val exactTarget = remember(settings.selectedProfileId, allProfiles, subscriptions, settings.manualConfigsEnabledForConnection) {
+        settings.selectedProfileId?.let { id ->
+            val profile = allProfiles.firstOrNull { it.id == id }
+            ExactTargetDisplay(
+                ConnectionTarget.Exact(id), profile,
+                ConnectionTargetResolver.exactUnavailableReason(profile, subscriptions, settings.manualConfigsEnabledForConnection)
+            )
+        }
+    }
+    val sourceNames = remember(subscriptions) { subscriptions.associate { it.id to it.name } }
     val connectionSources by viewModel.connectionSources.collectAsStateWithLifecycle()
     val detailsExpanded by viewModel.detailsExpanded.collectAsStateWithLifecycle()
     val matchingCountsByCountry = remember(eligibleProfiles) {
@@ -249,7 +271,11 @@ fun LuxyVpnApp(
     }
     MinimalHome(
         state = state,
-        serverCount = selectedCountryCode?.let { matchingCountsByCountry[it] ?: 0 } ?: eligibleProfiles.size,
+        serverCount = when {
+            exactTarget != null -> if (exactTarget.unavailable == null) 1 else 0
+            selectedCountryCode != null -> matchingCountsByCountry[selectedCountryCode] ?: 0
+            else -> eligibleProfiles.size
+        },
         importing = importing,
         selecting = selecting,
         permissionPending = permissionPending,
@@ -260,8 +286,11 @@ fun LuxyVpnApp(
         availableCountries = availableCountries,
         countryCounts = matchingCountsByCountry,
         selectedCountryAvailable = selectedCountryCode == null || selectedCountryCode in matchingCountsByCountry,
-        onSelectCountry = viewModel::selectCountry,
-        onConfirmCountrySwitch = viewModel::switchCountryAndReconnect,
+        exactTarget = exactTarget,
+        exactProfiles = eligibleProfiles,
+        targetSourceNames = sourceNames,
+        networkFingerprint = networkFingerprint,
+        onSelectTarget = { viewModel.requestTarget(it) },
         enabledSourceCount = connectionSources.count { it.isEnabledForConnection },
         totalStoredCount = allProfiles.size,
         connectionSources = connectionSources,
@@ -289,8 +318,11 @@ internal fun MinimalHome(
     selectedCountry: CountryOption? = null,
     availableCountries: List<CountryOption> = emptyList(),
     selectedCountryAvailable: Boolean = true,
-    onSelectCountry: (String?) -> Unit = {},
-    onConfirmCountrySwitch: (String?) -> Unit = {},
+    exactTarget: ExactTargetDisplay? = null,
+    exactProfiles: List<ServerProfileEntity> = emptyList(),
+    targetSourceNames: Map<String, String> = emptyMap(),
+    networkFingerprint: String = "",
+    onSelectTarget: (ConnectionTarget) -> Unit = {},
     enabledSourceCount: Int = if (serverCount > 0) 1 else 0,
     totalStoredCount: Int = serverCount,
     connectionSources: List<ConnectionSourceSummary> = emptyList(),
@@ -307,23 +339,15 @@ internal fun MinimalHome(
 ) {
     val colors = LocalLuxyColors.current
     val idle = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR
-    val isActiveOrConnecting = selecting || !idle
     val locationEnabled = !importing && !permissionPending && state != ConnectionState.DISCONNECTING
     val connectEnabled = !importing && !permissionPending &&
         state != ConnectionState.DISCONNECTING &&
         ((serverCount > 0 && enabledSourceCount > 0) || !idle || selecting)
     var showLocationSheet by rememberSaveable { mutableStateOf(false) }
+    var openExact by rememberSaveable { mutableStateOf(false) }
     var showSourcesSheet by rememberSaveable { mutableStateOf(false) }
-    var hasPendingSwitch by rememberSaveable { mutableStateOf(false) }
-    var pendingSwitchCode by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(locationEnabled) {
         if (!locationEnabled) showLocationSheet = false
-    }
-    LaunchedEffect(isActiveOrConnecting) {
-        if (!isActiveOrConnecting) {
-            hasPendingSwitch = false
-            pendingSwitchCode = null
-        }
     }
     val action = stringResource(
         when {
@@ -372,10 +396,6 @@ internal fun MinimalHome(
         else ->
             stringResource(R.string.minimal_configs_eligible_many, localizedConfigs)
     }
-    val selectorLabel = selectedCountry?.let {
-        if (it.flag.isNotEmpty()) "${it.flag} ${it.name}" else it.name
-    } ?: stringResource(R.string.location_automatic)
-    val selectorCd = stringResource(R.string.location_selector_cd, selectorLabel)
     val orbBrush = remember(colors.primary) {
         Brush.verticalGradient(
             colors = listOf(
@@ -536,52 +556,18 @@ internal fun MinimalHome(
                         color = colors.onBackground
                     )
                     Spacer(Modifier.height(14.dp))
-                    if (totalStoredCount > 0 || serverCount > 0 || selectedCountry != null) {
-                        Surface(
-                            onClick = { showLocationSheet = true },
-                            enabled = locationEnabled,
-                            shape = RoundedCornerShape(999.dp),
-                            color = colors.surface,
-                            border = BorderStroke(1.dp, colors.outline),
-                            modifier = Modifier
-                                .widthIn(max = 280.dp)
-                                .heightIn(min = 48.dp)
-                                .semantics { contentDescription = selectorCd }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                if (selectedCountry == null) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Public,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                        tint = if (locationEnabled) colors.primary else colors.onSurfaceVariant
-                                    )
-                                } else if (selectedCountry.flag.isNotEmpty()) {
-                                    Text(
-                                        text = selectedCountry.flag,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                                Text(
-                                    text = selectedCountry?.name ?: stringResource(R.string.location_automatic),
-                                    modifier = Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (locationEnabled) colors.onSurface else colors.onSurfaceVariant
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                    tint = colors.onSurfaceVariant
-                                )
-                            }
+                    if (totalStoredCount > 0 || serverCount > 0 || selectedCountry != null || exactTarget != null) {
+                        HomeTargetPill(selectedCountry, exactTarget, locationEnabled) {
+                            openExact = false
+                            showLocationSheet = true
                         }
-                        if (totalStoredCount > 0 && enabledSourceCount == 0) {
+                        if (exactTarget?.unavailable != null) {
+                            UnavailableExactTarget(
+                                exactTarget.unavailable, locationEnabled,
+                                onAutomatic = { onSelectTarget(ConnectionTarget.Automatic) },
+                                onBrowse = { openExact = true; showLocationSheet = true }
+                            )
+                        } else if (totalStoredCount > 0 && enabledSourceCount == 0) {
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = stringResource(R.string.minimal_all_sources_disabled),
@@ -641,7 +627,9 @@ internal fun MinimalHome(
                     }
                 }
 
-                if (state == ConnectionState.ERROR && !lastError.isNullOrBlank()) {
+                if (state == ConnectionState.ERROR && !lastError.isNullOrBlank() &&
+                    !(exactTarget?.unavailable != null && lastError == ConnectionTargetResolver.EXACT_UNAVAILABLE)
+                ) {
                     Spacer(Modifier.height(12.dp))
                     ConnectionErrorBanner(
                         errorMessage = lastError,
@@ -728,20 +716,18 @@ internal fun MinimalHome(
         }
     }
     if (showLocationSheet) {
-        CountrySelectionSheet(
-            selectedCountryCode = selectedCountry?.code,
-            availableCountries = availableCountries,
-            countryCounts = countryCounts,
-            language = language,
-            onSelect = { targetCode ->
+        val selected = exactTarget?.target ?: ConnectionTarget.country(selectedCountry?.code)
+        ServerTargetSheet(
+            selected = selected,
+            countries = availableCountries,
+            counts = countryCounts,
+            profiles = exactProfiles,
+            sourceNames = targetSourceNames,
+            networkFingerprint = networkFingerprint,
+            openExact = openExact,
+            onSelect = { target ->
                 showLocationSheet = false
-                if (targetCode == selectedCountry?.code) return@CountrySelectionSheet
-                if (isActiveOrConnecting) {
-                    pendingSwitchCode = targetCode
-                    hasPendingSwitch = true
-                } else {
-                    onSelectCountry(targetCode)
-                }
+                if (target != selected) onSelectTarget(target)
             },
             onDismiss = { showLocationSheet = false }
         )
@@ -754,46 +740,6 @@ internal fun MinimalHome(
             onToggleSubscription = onToggleSubscriptionSource,
             onToggleManual = onToggleManualSource,
             onDismiss = { showSourcesSheet = false }
-        )
-    }
-    if (hasPendingSwitch) {
-        val targetLabel = pendingSwitchCode?.let { code ->
-            availableCountries.firstOrNull { it.code == code }?.let {
-                if (it.flag.isNotEmpty()) "${it.flag} ${it.name}" else it.name
-            } ?: ServerCountryResolver.displayLabel(code, locale)
-        } ?: stringResource(R.string.location_automatic)
-        AlertDialog(
-            onDismissRequest = {
-                hasPendingSwitch = false
-                pendingSwitchCode = null
-            },
-            containerColor = colors.surface,
-            titleContentColor = colors.onBackground,
-            textContentColor = colors.onSurfaceVariant,
-            title = { Text(stringResource(R.string.location_switch_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(stringResource(R.string.location_switch_message, targetLabel))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = pendingSwitchCode
-                    hasPendingSwitch = false
-                    pendingSwitchCode = null
-                    onConfirmCountrySwitch(target)
-                }) {
-                    Text(stringResource(R.string.location_switch_confirm), color = colors.primary)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    hasPendingSwitch = false
-                    pendingSwitchCode = null
-                }) {
-                    Text(stringResource(R.string.minimal_cancel), color = colors.onSurfaceVariant)
-                }
-            }
         )
     }
 }
@@ -954,169 +900,6 @@ private object GlobeDots {
         val dLat = (lat - cLat) / rLat
         val dLon = (lon - cLon) / rLon
         return dLat * dLat + dLon * dLon <= 1.0
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CountrySelectionSheet(
-    selectedCountryCode: String?,
-    availableCountries: List<CountryOption>,
-    countryCounts: Map<String, Int>,
-    language: String,
-    onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val colors = LocalLuxyColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.surface,
-        contentColor = colors.onSurface,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.outline) }
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 16.dp)
-        ) {
-            Text(
-                text = stringResource(R.string.location_sheet_title),
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.onBackground,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-            )
-            Spacer(Modifier.height(8.dp))
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                item(key = "automatic") {
-                    LocationOptionRow(
-                        selected = selectedCountryCode == null,
-                        onClick = { onSelect(null) },
-                        leading = {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .background(colors.accentSoft, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Public,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = colors.primary
-                                )
-                            }
-                        },
-                        title = stringResource(R.string.location_automatic),
-                        subtitle = stringResource(R.string.location_recommended)
-                    )
-                }
-                if (availableCountries.isNotEmpty()) {
-                    item(key = "divider") {
-                        HorizontalDivider(
-                            color = colors.outlineVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                        )
-                    }
-                    items(availableCountries, key = { it.code }) { country ->
-                        val count = countryCounts[country.code] ?: 0
-                        val localizedCount = if (count > 1) Digits.localize(count.toString(), language) else null
-                        val countDescription = localizedCount?.let {
-                            stringResource(R.string.minimal_configs_matching_many, it)
-                        }
-                        LocationOptionRow(
-                            selected = selectedCountryCode == country.code,
-                            onClick = { onSelect(country.code) },
-                            leading = {
-                                Box(
-                                    modifier = Modifier.widthIn(min = 36.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = country.flag,
-                                        modifier = Modifier.clearAndSetSemantics {},
-                                        fontSize = 20.sp
-                                    )
-                                }
-                            },
-                            title = country.name,
-                            count = localizedCount,
-                            countDescription = countDescription
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LocationOptionRow(
-    selected: Boolean,
-    onClick: () -> Unit,
-    leading: @Composable () -> Unit,
-    title: String,
-    subtitle: String? = null,
-    count: String? = null,
-    countDescription: String? = null
-) {
-    val colors = LocalLuxyColors.current
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) colors.accentSoft else Color.Transparent,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            leading()
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                    color = colors.onSurface
-                )
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant
-                    )
-                }
-            }
-            if (count != null) {
-                Text(
-                    text = count,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.clearAndSetSemantics {
-                        if (countDescription != null) contentDescription = countDescription
-                    }
-                )
-            }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = stringResource(R.string.location_selected_cd),
-                    modifier = Modifier.size(20.dp),
-                    tint = colors.primary
-                )
-            }
-        }
     }
 }
 

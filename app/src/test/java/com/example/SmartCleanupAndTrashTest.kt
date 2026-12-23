@@ -544,6 +544,26 @@ class SmartCleanupAndTrashTest {
     }
 
     @Test
+    fun exactTargetIsProtectedFromCleanupAndAStaleTrashReview() = runBlocking {
+        val live = profile("last-active", health = HealthStatus.INVALID)
+        val exact = profile("exact", health = HealthStatus.INVALID)
+        val other = profile("another", health = HealthStatus.INVALID)
+        val profiles = listOf(live, exact, other)
+        database.serverProfileDao().upsertAll(profiles)
+        val oldReview = analyze(profiles).groups.flatMap { it.items }
+        assertEquals(3, oldReview.size)
+        repository.updateSettings { it.copy(activeProfileId = live.id, selectedProfileId = exact.id) }
+
+        val current = SmartCleanupAnalyzer.analyze(
+            profiles, emptyList(), selectedProfileId = exact.id, lastActiveProfileId = live.id
+        )
+        assertEquals(listOf(other.id), current.groups.flatMap { group -> group.items.map { it.profile.id } })
+        assertEquals(1, repository.moveProfilesToTrash(oldReview, "Smart cleanup")?.count)
+        assertEquals(setOf(live.id, exact.id), repository.getAllProfiles().map { it.id }.toSet())
+        assertEquals(other.id, database.deletedProfileBackupDao().getAll().single().profileId)
+    }
+
+    @Test
     fun cleanupCommitRequiresTheReviewedDuplicateKeeperToStillExist() = runBlocking {
         val keeper = profile("keeper", preferred = true)
         val duplicate = keeper.copy(id = "duplicate", isPinned = false)

@@ -1,6 +1,7 @@
 package com.example
 
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.ConnectionTarget
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.model.ConnectionState
@@ -10,10 +11,18 @@ import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
 import com.example.ui.LuxyVpnViewModel
 import com.example.vpn.LuxyVpnService
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -78,12 +87,12 @@ class CountrySelectionViewModelTest {
     fun selectedCountryPersistsAcrossFreshDataStoreAndRepositoryInstances() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<LuxyVpnApplication>()
         withContext(Dispatchers.IO) {
-            app.repository.setSelectedCountry("DE")
+            app.repository.updateSettings { it.copy(selectedCountryCode = "DE") }
             val freshStore = SettingsDataStore(app)
             val freshRepo = LuxyVpnRepository(app.database, freshStore)
             assertEquals("DE", freshRepo.getSettings().selectedCountryCode)
 
-            freshRepo.setSelectedCountry(null)
+            freshRepo.updateSettings { it.copy(selectedCountryCode = null) }
             assertNull(app.repository.getSettings().selectedCountryCode)
         }
     }
@@ -97,7 +106,7 @@ class CountrySelectionViewModelTest {
         val unknown = profile("unk1", "My server")
         withContext(Dispatchers.IO) {
             app.repository.saveProfiles(listOf(us1, de1, de2, unknown))
-            app.repository.setSelectedCountry(null)
+            app.repository.updateSettings { it.copy(selectedCountryCode = null) }
         }
 
         val autoVm = LuxyVpnViewModel(app)
@@ -110,7 +119,7 @@ class CountrySelectionViewModelTest {
         assertFalse(autoVm.uiNotice.value?.contains("No servers responded") == true)
         assertTrue(withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") })
 
-        withContext(Dispatchers.IO) { app.repository.setSelectedCountry("DE") }
+        withContext(Dispatchers.IO) { app.repository.updateSettings { it.copy(selectedCountryCode = "DE") } }
         val deVm = LuxyVpnViewModel(app)
         deVm.toggleConnect()
         awaitMainUntil {
@@ -126,12 +135,12 @@ class CountrySelectionViewModelTest {
         val app = ApplicationProvider.getApplicationContext<LuxyVpnApplication>()
         withContext(Dispatchers.IO) {
             app.repository.saveProfiles(listOf(profile("us1", "🇺🇸 US 1")))
-            app.repository.setSelectedCountry("DE")
+            app.repository.updateSettings { it.copy(selectedCountryCode = "DE") }
         }
 
         val vm = LuxyVpnViewModel(app)
-        awaitMainUntil { vm.selectedCountryCode.value == "DE" && vm.profiles.value.size == 1 }
-        assertFalse(vm.hasEligibleServersForSelectedCountry())
+        awaitMainUntil { vm.settings.value.selectedCountryCode == "DE" && vm.profiles.value.size == 1 }
+        assertEquals("No servers available for the selected country", vm.targetPreflightFailure())
 
         vm.toggleConnect()
         awaitMainUntil { vm.uiNotice.value != null }
@@ -147,7 +156,7 @@ class CountrySelectionViewModelTest {
         val us1 = profile("us1", "🇺🇸 US 1")
         withContext(Dispatchers.IO) {
             app.repository.saveProfiles(listOf(us1, de1, de2))
-            app.repository.setSelectedCountry("US")
+            app.repository.updateSettings { it.copy(selectedCountryCode = "US") }
         }
 
         // Start an active connection attempt on US first.
@@ -160,7 +169,7 @@ class CountrySelectionViewModelTest {
 
         val vm = LuxyVpnViewModel(app)
         // Switching to a country with no servers preserves existing selection and connection.
-        vm.switchCountryAndReconnect("FR")
+        vm.requestTarget(ConnectionTarget.Country("FR"))
         awaitMainUntil { vm.uiNotice.value != null }
         assertEquals("No servers available for the selected country", vm.uiNotice.value)
         assertEquals("US", withContext(Dispatchers.IO) { app.repository.getSettings().selectedCountryCode })
@@ -168,9 +177,10 @@ class CountrySelectionViewModelTest {
 
         // Switching to DE disconnects US, persists DE, and reports ERROR when tunnel startup fails.
         Shadows.shadowOf(app).clearStartedServices()
-        vm.switchCountryAndReconnect("DE")
+        vm.requestTarget(ConnectionTarget.Country("DE"))
         val startedNodes = mutableListOf<String?>()
         awaitMainUntil {
+            if (vm.pendingTargetSwitch.value != null) vm.confirmTargetSwitch()
             while (true) {
                 val intent = Shadows.shadowOf(app).nextStartedService ?: break
                 if (intent.action == LuxyVpnService.ACTION_START) {
@@ -216,5 +226,49 @@ class CountrySelectionViewModelTest {
         assertTrue(stored.all {
             it.lastErrorCategory == ErrorCategory.NONE.name && it.lastAttemptAt == null
         })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun exactTargetSelectionIsExclusiveAndAStaleConfirmationCannotSwitchAttempts() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<LuxyVpnApplication>()
+        val exact = profile("exact", "Germany").copy(manualCountryCode = "DE")
+        val other = profile("other", "United States").copy(manualCountryCode = "US")
+        app.repository.saveProfiles(listOf(other, exact))
+        app.repository.setActiveProfile(other.id)
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val vm = LuxyVpnViewModel(app)
+        try {
+            vm.requestTarget(ConnectionTarget.Country("US")).join()
+            assertEquals("US", app.repository.getSettings().selectedCountryCode)
+            vm.requestTarget(ConnectionTarget.Exact(exact.id)).join()
+            val fresh = LuxyVpnRepository(app.database, SettingsDataStore(app)).getSettings()
+            assertEquals(exact.id, fresh.selectedProfileId)
+            assertNull(fresh.selectedCountryCode)
+            assertEquals(other.id, fresh.activeProfileId)
+
+            vm.requestTarget(ConnectionTarget.Automatic).join()
+            assertEquals(ConnectionTarget.Automatic, ConnectionTarget.from(app.repository.getSettings()))
+            vm.requestTarget(ConnectionTarget.Exact(exact.id)).join()
+            vm.connectIfIdle()
+            withTimeout(5_000) { vm.telemetry.first { it.connectionState == ConnectionState.CONNECTING } }
+            val running = app.tunnelManager.currentRequestId()
+            assertEquals(exact.id, vm.telemetry.value.activeNode?.id)
+            vm.requestTarget(ConnectionTarget.Exact(other.id)).join()
+            assertEquals(ConnectionTarget.Exact(other.id), vm.pendingTargetSwitch.value?.target)
+            vm.dismissTargetSwitch()
+            assertNull(vm.confirmTargetSwitch())
+            assertEquals(running, app.tunnelManager.currentRequestId())
+
+            vm.requestTarget(ConnectionTarget.Exact(other.id)).join()
+            app.repository.setProfileEnabled(other.id, false)
+            checkNotNull(vm.confirmTargetSwitch()).join()
+            assertEquals("The selected server is unavailable", vm.uiNotice.value)
+            assertEquals(exact.id, app.repository.getSettings().selectedProfileId)
+            assertEquals(running, app.tunnelManager.currentRequestId())
+        } finally {
+            vm.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
     }
 }

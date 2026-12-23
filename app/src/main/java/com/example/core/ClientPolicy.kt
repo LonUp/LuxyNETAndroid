@@ -86,6 +86,7 @@ object ClientPolicy {
     fun settings(current: StabilitySettings): StabilitySettings = StabilitySettings(
         activeProfileId = current.activeProfileId,
         selectedCountryCode = ServerCountryResolver.normalizeCode(current.selectedCountryCode),
+        selectedProfileId = current.selectedProfileId,
         theme = current.theme,
         language = current.language,
         subscriptionUserAgent = current.subscriptionUserAgent,

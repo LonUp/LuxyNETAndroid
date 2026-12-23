@@ -284,6 +284,7 @@ object BackupRepositoryHelper {
             dataStore.updateSettings { current ->
                 current.copy(
                     selectedCountryCode = pending.selectedCountryCode,
+                    selectedProfileId = null,
                     manualConfigsEnabledForConnection = pending.manualConfigsEnabledForConnection,
                     language = pending.language,
                     theme = theme,

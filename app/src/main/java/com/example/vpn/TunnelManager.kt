@@ -4,15 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.SystemClock
-import com.example.core.AutomaticServerSelector
+import com.example.core.AutomaticServerSelector.SelectionPlan
 import com.example.core.ClientPolicy
+import com.example.core.ConnectionTarget
+import com.example.core.ConnectionTargetResolver
+import com.example.core.failureMessage
 import com.example.core.ErrorClassifier
 import com.example.core.ExitCountryVerifier
 import com.example.core.GeoIpDatabase
 import com.example.core.HealthObservationTime
 import com.example.core.ProbeOutcome
 import com.example.core.ProfileHealthObservation
-import com.example.core.ServerCountryResolver
 import com.example.core.SensitiveDataRedactor
 import com.example.core.TunnelLeakChecker
 import com.example.core.VpnPosture
@@ -114,7 +116,7 @@ class TunnelManager internal constructor(
     private var lastTrafficRx = 0L
     private var lastTrafficTx = 0L
     private var lastTrafficSampleElapsedMs = 0L
-    @Volatile private var lastSelectedCountryCode: String? = null
+    @Volatile private var attemptTarget: ConnectionTarget = ConnectionTarget.Automatic
     @Volatile private var connectionDeadlineMs = 0L
     @Volatile private var intentionalDisconnect = false
     private var lastNetworkRoute = networkMonitor.routes.value
@@ -173,24 +175,73 @@ class TunnelManager internal constructor(
         } else null
     }
 
-    internal suspend fun switchCountryAndConnect(
-        target: String?,
-        expectedRequest: Long
-    ): AutomaticServerSelector.SelectionPlan? = tunnelMutex.withLock {
+    internal suspend fun changeTarget(
+        target: ConnectionTarget,
+        expectedRequest: Long,
+        reconnectConfirmed: Boolean = false
+    ): TargetChange = tunnelMutex.withLock {
         val caller = currentCoroutineContext()
         repository.reconcilePendingRestore()
-        repository.commitCountrySwitch(
+        val current = _telemetry.value
+        val active = isTunnelActiveOrConnecting()
+        var reconnectTo: List<ServerProfileEntity>? = null
+        var result: TargetChange = TargetChange.Superseded
+        repository.commitTargetSelection(
             target, activeNetworkFingerprint(),
             stillCurrent = {
                 caller.isActive && isCurrentRequest(expectedRequest) &&
                     _telemetry.value.connectionState != ConnectionState.DISCONNECTING
+            },
+            shouldCommit = { settings, plan ->
+                val ordered = (plan as? SelectionPlan.Candidates)?.ordered.orEmpty()
+                val sameSelection = ConnectionTarget.from(settings) == target
+                val alreadyLive = current.connectionState == ConnectionState.CONNECTED &&
+                    target is ConnectionTarget.Exact &&
+                    ordered.singleOrNull()?.let { ConnectionTargetResolver.isSameServer(it, current.activeNode) } == true
+                val reconnect = active && !sameSelection && !alreadyLive
+                result = when {
+                    ordered.isEmpty() && (active || target != ConnectionTarget.Automatic) -> TargetChange.Unavailable(plan)
+                    reconnect && !reconnectConfirmed -> TargetChange.ConfirmReconnect
+                    else -> TargetChange.Applied
+                }
+                if (reconnect && result == TargetChange.Applied) reconnectTo = ordered
+                result == TargetChange.Applied
+            },
+            onCommitted = {
+                synchronized(connectionAdmission) {
+                    if (!isCurrentRequest(expectedRequest)) return@synchronized false
+                    val ordered = reconnectTo
+                    if (ordered != null) {
+                        val retiring = attempts.get()
+                        if (!connectCandidates(ordered, target)) return@synchronized false
+                        // The service awaits the retiring owner's stop before reusing the TUN.
+                        if (retiring > 0) core.stopCore(retiring)
+                    } else if (active) {
+                        attemptTarget = target
+                    }
+                    true
+                }
             }
-        ) { eligible ->
-            val retiring = attempts.get()
-            connectCandidates(eligible, target)
-            // Eligibility and selection are committed. Start retiring this owner while the
-            // library snapshot is still protected; the service will await stop before reusing TUN.
-            if (retiring > 0) core.stopCore(retiring)
+        ) ?: return@withLock TargetChange.Superseded
+        result
+    }
+
+    internal suspend fun connectSelectedTargetIfIdle(expectedRequest: Long): SelectionPlan? = tunnelMutex.withLock {
+        if (isTunnelActiveOrConnecting() || !isCurrentRequest(expectedRequest)) return@withLock null
+        repository.reconcilePendingRestore()
+        startSelectedTargetLocked(expectedRequest)
+    }
+
+    private suspend fun startSelectedTargetLocked(expectedRequest: Long): SelectionPlan? {
+        val caller = currentCoroutineContext()
+        return repository.withResolvedTarget(null, activeNetworkFingerprint()) { target, plan ->
+            synchronized(connectionAdmission) {
+                if (!caller.isActive || !isCurrentRequest(expectedRequest) || isTunnelActiveOrConnecting()) {
+                    return@synchronized null
+                }
+                if (plan is SelectionPlan.Candidates && plan.ordered.isNotEmpty()) connectCandidates(plan.ordered, target)
+                plan
+            }
         }
     }
 
@@ -219,19 +270,21 @@ class TunnelManager internal constructor(
     }
 
     /** Hands off synchronously so a second click always cancels, never starts a second selector. */
-    fun connectCandidates(
+    internal fun connectCandidates(
         profiles: List<ServerProfileEntity>,
-        selectedCountryCode: String? = null
+        target: ConnectionTarget = ConnectionTarget.Automatic
     ): Boolean = synchronized(connectionAdmission) {
         if (restoringBackup) return@synchronized false
-        intentionalDisconnect = false
-        lastSelectedCountryCode = ServerCountryResolver.normalizeCode(selectedCountryCode)
-        networkMonitor.sample()
         val eligible = profiles.asSequence()
-            .filter { ClientPolicy.isSupported(it) && it.isEnabled }
+            .filter { ClientPolicy.isSupported(it) && it.isEnabled &&
+                (target !is ConnectionTarget.Exact || it.id == target.profileId) }
             .distinctBy { it.id }
             .take(MAX_CONNECTION_ATTEMPTS)
             .toList()
+        if (target is ConnectionTarget.Exact && eligible.isEmpty()) return@synchronized false
+        intentionalDisconnect = false
+        attemptTarget = target
+        networkMonitor.sample()
         lastConnectCandidates = eligible
         val request = connectionRequests.incrementAndGet()
         core.retireEndpoint(attempts.get())
@@ -281,6 +334,17 @@ class TunnelManager internal constructor(
             lastFailure = "Unable to start this server"
         }
         if (!isCurrentRequest(request)) return
+        if (attemptTarget is ConnectionTarget.Exact && candidateIndex > 0 &&
+            SystemClock.elapsedRealtime() < connectionDeadlineMs
+        ) {
+            deadlineJob?.cancel()
+            val profile = _telemetry.value.activeNode
+            beginRecoveryLocked(
+                request, profile, lastFailure, ErrorClassifier.classify(lastFailure, activeProfile = profile),
+                immediate = false
+            )
+            return
+        }
         val cutoff = attempts.incrementAndGet()
         core.stopCore(cutoff)
         stopService(cutoff)
@@ -344,7 +408,7 @@ class TunnelManager internal constructor(
         disconnectJob(reason)
     }
 
-    private fun disconnectJob(reason: String?): Deferred<Boolean> {
+    private fun disconnectJob(reason: String?): Deferred<Boolean> = synchronized(connectionAdmission) {
         intentionalDisconnect = true
         val request = connectionRequests.incrementAndGet()
         val cutoff = attempts.incrementAndGet()
@@ -360,7 +424,7 @@ class TunnelManager internal constructor(
         _telemetry.value = resetSessionTelemetry(_telemetry.value).copy(connectionState = ConnectionState.DISCONNECTING)
         // Offload native stop immediately. The service will await the same per-owner handle.
         val nativeStop = core.stopCore(cutoff)
-        return scope.async {
+        scope.async {
             val completion = stopService(cutoff)
             val stopped = withTimeoutOrNull(serviceStopTimeoutMs) {
                 val serviceClosed = completion?.await() ?: true
@@ -607,7 +671,7 @@ class TunnelManager internal constructor(
                 val exit = runCatching { exitCountryVerifier.verifyExit(transport) }.getOrNull()
                 if (!isCurrentVerification()) return@launch
                 val country = exit?.countryCode
-                val target = lastSelectedCountryCode
+                val target = (attemptTarget as? ConnectionTarget.Country)?.code
                 val matchesCountry = target == null || country == null || target == country
                 val posture = if (matchesCountry) runCatching(vpnPostureProvider).getOrNull() else null
                 val leak = if (matchesCountry) {
@@ -748,6 +812,11 @@ class TunnelManager internal constructor(
                 if (!isCurrentAttempt(attempt)) return@withLock
 
                 if (state == ConnectionState.CONNECTING) {
+                    if (attemptTarget is ConnectionTarget.Exact) {
+                        deadlineJob?.cancel()
+                        beginRecoveryLocked(request, profile, message, classified, immediate = false)
+                        return@withLock
+                    }
                     _telemetry.value = _telemetry.value.copy(
                         lastErrorCategory = category,
                         lastErrorTechnicalDetail = redactTechnicalDetail(
@@ -815,11 +884,7 @@ class TunnelManager internal constructor(
         lastRecoveryOriginalMessage = message
         lastRecoveryTechnicalDetail = core.lastCoreError() ?: classified.technicalDetail
 
-        val settings = runCatching { repository.getSettings() }.getOrNull()
-        val selectedCountry = lastSelectedCountryCode
-            ?: ServerCountryResolver.normalizeCode(settings?.selectedCountryCode)
-        lastSelectedCountryCode = selectedCountry
-        if (failedProfile != null) {
+        if (failedProfile != null && attemptTarget !is ConnectionTarget.Exact) {
             recoveryCurrentProfile = failedProfile
             recoveryCurrentRetryPending = isTransient(lastRecoveryCategory)
             if (!recoveryCurrentRetryPending) recoveryAttemptedIds += failedProfile.id
@@ -858,7 +923,25 @@ class TunnelManager internal constructor(
                     finishRecoveryLocked(request)
                     return@withLock
                 }
-                val next = selectNextRecoveryCandidateLocked()
+                val plan = try {
+                    repository.withResolvedTarget(
+                        attemptTarget, activeNetworkFingerprint(),
+                        _telemetry.value.activeNode?.id ?: lastConnectCandidates.firstOrNull()?.id
+                    ) { _, plan -> plan }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    finishRecoveryLocked(request, "Could not read settings")
+                    return@withLock
+                }
+                if (!isCurrentRequest(request) || intentionalDisconnect) return@withLock
+                if (plan is ConnectionTargetResolver.ExactUnavailable) {
+                    finishRecoveryLocked(request, ConnectionTargetResolver.EXACT_UNAVAILABLE)
+                    return@withLock
+                }
+                val ordered = (plan as? SelectionPlan.Candidates)?.ordered.orEmpty()
+                val next = if (attemptTarget is ConnectionTarget.Exact) ordered.singleOrNull()
+                else selectNextRankedRecoveryCandidate(ordered)
                 if (SystemClock.elapsedRealtime() - recoveryStartedAtMs > RECOVERY_WINDOW_MS) {
                     finishRecoveryLocked(request)
                     return@withLock
@@ -887,21 +970,7 @@ class TunnelManager internal constructor(
         }
     }
 
-    private suspend fun selectNextRecoveryCandidateLocked(): ServerProfileEntity? {
-        val settings = runCatching { repository.getSettings() }.getOrNull()
-        val selectedCountry = lastSelectedCountryCode
-            ?: ServerCountryResolver.normalizeCode(settings?.selectedCountryCode)
-        val profiles = runCatching { repository.getAllProfiles() }.getOrDefault(emptyList())
-        val subscriptions = runCatching { repository.getAllSubscriptions() }.getOrDefault(emptyList())
-        val plan = AutomaticServerSelector.buildPlan(
-            allProfiles = profiles,
-            subscriptions = subscriptions,
-            manualConfigsEnabled = settings?.manualConfigsEnabledForConnection ?: false,
-            selectedCountryCode = selectedCountry,
-            previousActiveId = _telemetry.value.activeNode?.id ?: lastConnectCandidates.firstOrNull()?.id,
-            currentNetworkFingerprint = activeNetworkFingerprint()
-        )
-        val ordered = (plan as? AutomaticServerSelector.SelectionPlan.Candidates)?.ordered.orEmpty()
+    private fun selectNextRankedRecoveryCandidate(ordered: List<ServerProfileEntity>): ServerProfileEntity? {
         recoveryCandidates = ordered.filterNot { it.id in recoveryAttemptedIds }
 
         val currentRetry = if (recoveryCurrentRetryPending) {
@@ -921,7 +990,7 @@ class TunnelManager internal constructor(
         return next
     }
 
-    private suspend fun finishRecoveryLocked(request: Long) {
+    private fun finishRecoveryLocked(request: Long, unavailable: String? = null) {
         if (!isCurrentRequest(request)) return
         recoveryJob?.cancel()
         recoveryJob = null
@@ -932,13 +1001,13 @@ class TunnelManager internal constructor(
         val exactInterfaceFailure = lastRecoveryOriginalMessage == VPN_INTERFACE_FAILURE ||
             lastRecoveryUserMessage == VPN_INTERFACE_FAILURE ||
             _telemetry.value.lastError == VPN_INTERFACE_FAILURE
-        val errorMessage = if (exactInterfaceFailure) VPN_INTERFACE_FAILURE
-            else lastRecoveryUserMessage.ifBlank { ErrorClassifier.userMessageFor(lastRecoveryCategory) }
+        val errorMessage = unavailable ?: if (exactInterfaceFailure) VPN_INTERFACE_FAILURE
+        else lastRecoveryUserMessage.ifBlank { ErrorClassifier.userMessageFor(lastRecoveryCategory) }
         _telemetry.value = resetSessionTelemetry(_telemetry.value).copy(
             connectionState = ConnectionState.ERROR,
             lastError = errorMessage,
             lastErrorCategory = lastRecoveryCategory,
-            lastErrorTechnicalDetail = redactTechnicalDetail(
+            lastErrorTechnicalDetail = if (unavailable != null) null else redactTechnicalDetail(
                 lastRecoveryTechnicalDetail ?: lastRecoveryOriginalMessage,
                 _telemetry.value.activeNode
             ),
@@ -1198,13 +1267,15 @@ class TunnelManager internal constructor(
 
     internal suspend fun startAlwaysOnIfIdle(): Unit = tunnelMutex.withLock {
         if (isTunnelActiveOrConnecting()) return@withLock
+        val request = currentRequestId()
         intentionalDisconnect = false
         synchronized(serviceLock) {
             if (serviceStartAttempt == NO_SERVICE) serviceStartAttempt = 0L
         }
         runCatching { repository.ensureMigrated() }
-        val settings = try {
-            repository.getConnectionSettings()
+        val plan = try {
+            repository.reconcilePendingRestore()
+            startSelectedTargetLocked(request)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: RestoreReconciliationException) {
@@ -1214,23 +1285,9 @@ class TunnelManager internal constructor(
             failConnection("Could not read settings")
             return@withLock
         }
-        val allProfiles = runCatching { repository.getAllProfiles() }.getOrDefault(emptyList())
-        val subscriptions = runCatching { repository.getAllSubscriptions() }.getOrDefault(emptyList())
-        val country = settings.selectedCountryCode
-        val plan = AutomaticServerSelector.buildPlan(
-            allProfiles = allProfiles,
-            subscriptions = subscriptions,
-            manualConfigsEnabled = settings.manualConfigsEnabledForConnection,
-            selectedCountryCode = country,
-            previousActiveId = settings.activeProfileId,
-            currentNetworkFingerprint = activeNetworkFingerprint()
-        )
-        val ordered = (plan as? AutomaticServerSelector.SelectionPlan.Candidates)?.ordered.orEmpty()
-        if (isTunnelActiveOrConnecting()) return@withLock
-        if (ordered.isEmpty()) {
-            failConnection("No supported server is available")
-        } else {
-            connectCandidates(ordered, country)
+        if (plan?.failureMessage != null && isCurrentRequest(request) && !isTunnelActiveOrConnecting()) {
+            failConnection(if (plan is ConnectionTargetResolver.ExactUnavailable) ConnectionTargetResolver.EXACT_UNAVAILABLE
+            else "No supported server is available")
         }
     }
 

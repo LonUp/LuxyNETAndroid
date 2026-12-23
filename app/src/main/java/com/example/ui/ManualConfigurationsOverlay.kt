@@ -179,7 +179,9 @@ fun ManualConfigurationsOverlay(
     onPermanentlyDeleteTrash: (List<String>) -> Unit = {},
     onDismissCleanupSuggestions: (List<SmartCleanupItem>) -> Unit = {},
     subscriptionNames: Map<String, String> = emptyMap(),
-    networkFingerprint: String = ""
+    networkFingerprint: String = "",
+    canSelectExact: (String) -> Boolean = { false },
+    onSelectExact: ((String) -> Unit)? = null
 ) {
     BackHandler(onBack = onClose)
 
@@ -1271,6 +1273,18 @@ fun ManualConfigurationsOverlay(
                     }
                 }
 
+                if (onSelectExact != null) {
+                    OutlinedButton(
+                        onClick = {
+                            detailProfileId = null
+                            onSelectExact(detailProfile.id)
+                        },
+                        enabled = canSelectExact(detailProfile.id),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.target_use_exact))
+                    }
+                }
                 if (SourceType.parse(detailProfile.sourceType) == SourceType.LEGACY_UNCLASSIFIED) {
                     OutlinedButton(
                         onClick = {
@@ -1559,7 +1573,7 @@ private fun ConfidencePill(
 }
 
 @Composable
-private fun HealthBadge(
+internal fun HealthBadge(
     health: EffectiveHealthState,
     latencyMs: Int?,
     language: String,

@@ -29,7 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
-// A missing file is a fresh install. A corrupt file must not erase the selected country.
+// A missing file is a fresh install. A corrupt file must not widen the connection target.
 private val Context.luxyDataStore: DataStore<Preferences> by preferencesDataStore(name = "luxyvpn_settings")
 
 internal class SettingsUnavailableException(cause: Throwable? = null) :
@@ -41,6 +41,7 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
     private object Keys {
         val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
         val SELECTED_COUNTRY_CODE = stringPreferencesKey("selected_country_code")
+        val SELECTED_PROFILE_ID = stringPreferencesKey("selected_profile_id")
         val THEME_CONFIG = stringPreferencesKey("theme_config")
         val LANGUAGE = stringPreferencesKey("language")
         val ROUTING_MODE = stringPreferencesKey("routing_mode")
@@ -142,11 +143,17 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
 
     private fun decode(prefs: Preferences): StabilitySettings {
         val def = StabilitySettings()
+        val selectedProfile = prefs[Keys.SELECTED_PROFILE_ID]
+        val selectedCountry = prefs[Keys.SELECTED_COUNTRY_CODE]?.let {
+            ServerCountryResolver.normalizeCode(it) ?: throw SettingsUnavailableException()
+        }
+        if (selectedProfile?.isBlank() == true || (selectedProfile != null && selectedCountry != null)) {
+            throw SettingsUnavailableException()
+        }
         return StabilitySettings(
             activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID],
-            selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE]?.let {
-                ServerCountryResolver.normalizeCode(it) ?: throw SettingsUnavailableException()
-            },
+            selectedCountryCode = selectedCountry,
+            selectedProfileId = selectedProfile,
             theme = ThemeCodec.decode(prefs[Keys.THEME_CONFIG]) ?: ThemeConfig(),
             language = prefs[Keys.LANGUAGE] ?: def.language,
             routingMode = RoutingMode.parse(prefs[Keys.ROUTING_MODE]),
@@ -251,6 +258,8 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
 
             if (next.activeProfileId != null) prefs[Keys.ACTIVE_PROFILE_ID] = next.activeProfileId else prefs.remove(Keys.ACTIVE_PROFILE_ID)
             val normalizedCountry = ServerCountryResolver.normalizeCode(next.selectedCountryCode)
+            require(next.selectedProfileId?.isNotBlank() != false && (next.selectedProfileId == null || normalizedCountry == null))
+            if (next.selectedProfileId != null) prefs[Keys.SELECTED_PROFILE_ID] = next.selectedProfileId else prefs.remove(Keys.SELECTED_PROFILE_ID)
             if (normalizedCountry != null) prefs[Keys.SELECTED_COUNTRY_CODE] = normalizedCountry else prefs.remove(Keys.SELECTED_COUNTRY_CODE)
             prefs[Keys.THEME_CONFIG] = ThemeCodec.encode(next.theme)
             prefs[Keys.LANGUAGE] = next.language
@@ -355,7 +364,8 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
     internal suspend fun replaceActiveProfileIfUnchanged(expected: StabilitySettings, replacement: String?) {
         updateSettings { current ->
             if (current.activeProfileId == expected.activeProfileId &&
-                current.selectedCountryCode == expected.selectedCountryCode
+                current.selectedCountryCode == expected.selectedCountryCode &&
+                current.selectedProfileId == expected.selectedProfileId
             ) current.copy(activeProfileId = replacement) else current
         }
     }

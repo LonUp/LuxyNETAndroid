@@ -110,7 +110,9 @@ class SubscriptionsPageTest {
         smartCleanupPlan: SmartCleanupPlan = SmartCleanupPlan(groups = emptyList(), totalSuggested = 0),
         onToggleManualSource: (Boolean) -> Unit = {},
         edit: suspend (SubscriptionRefreshSchedule) -> Result<Unit> = { Result.success(Unit) },
-        restoration: StateRestorationTester? = null
+        restoration: StateRestorationTester? = null,
+        targetProfiles: List<ServerProfileEntity> = emptyList(),
+        onSelectExact: ((String) -> Unit)? = null
     ) {
         val content: @Composable () -> Unit = {
             val baseConfiguration = LocalConfiguration.current
@@ -161,7 +163,10 @@ class SubscriptionsPageTest {
                             ImportSummary(subscriptions = 1)
                         },
                         onExportBackup = { exportedPassphrase = it },
-                        onRequestRestoreBackup = { restoreRequested = true }
+                        onRequestRestoreBackup = { restoreRequested = true },
+                        allProfiles = targetProfiles,
+                        eligibleProfiles = targetProfiles.filter { it.isEnabled },
+                        onSelectExact = onSelectExact
                     )
                 }
             }
@@ -171,6 +176,21 @@ class SubscriptionsPageTest {
 
     private fun expandSubscriptionDetails(id: String = subscription.id) {
         compose.onNodeWithTag("subscription_details_$id").performScrollTo().performClick()
+    }
+
+    @Test
+    fun subscriptionServerListOffersTheEnabledExactServerWhileConnected() {
+        val selected = manualProfile("one", "Zurich").copy(
+            subscriptionId = subscription.id, sourceType = SourceType.SUBSCRIPTION.name
+        )
+        val disabled = selected.copy(id = "two", name = "Geneva", isEnabled = false)
+        var target: String? = null
+        render(enabled = false, targetProfiles = listOf(selected, disabled), onSelectExact = { target = it })
+        expandSubscriptionDetails()
+        compose.onNodeWithText("Browse subscription servers").performScrollTo().performClick()
+        compose.onNodeWithText("Geneva").assertIsNotEnabled()
+        compose.onNodeWithText("Zurich").performClick()
+        assertEquals(selected.id, target)
     }
 
     private fun manualProfile(id: String, name: String) = ServerProfileEntity(
