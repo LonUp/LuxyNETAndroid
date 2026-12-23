@@ -2,11 +2,8 @@ package com.example.core
 
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.AntiCensorshipPreset
-import com.example.data.model.AppSplitTunnelMode
-import com.example.data.model.ChainingMode
 import com.example.data.model.DnsPoolStrategy
 import com.example.data.model.NodeFeatureOverrides
-import com.example.data.model.RoutingMode
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TriState
 import java.util.Locale
@@ -89,13 +86,14 @@ object ClientPolicy {
         selectedProfileId = current.selectedProfileId,
         theme = current.theme,
         language = current.language,
+        directRoutingMode = current.directRoutingMode,
+        bypassLan = current.bypassLan,
+        blockAds = current.blockAds,
+        excludedAppPackages = current.excludedAppPackages,
         subscriptionUserAgent = current.subscriptionUserAgent,
         subscriptionTopNLimit = current.subscriptionTopNLimit,
-        geoDbVersion = current.geoDbVersion,
-        geoDbLastUpdatedAt = current.geoDbLastUpdatedAt,
         manualConfigsEnabledForConnection = current.manualConfigsEnabledForConnection,
         dismissedCleanupKeys = current.dismissedCleanupKeys,
-        routingMode = RoutingMode.GLOBAL,
         autoConnectOnLaunch = false,
         autoReconnect = false,
         smartFailover = false,
@@ -104,26 +102,18 @@ object ClientPolicy {
         tcpFastOpen = false,
         antiCensorshipPreset = AntiCensorshipPreset.DIRECT_LOW_LATENCY,
         utlsFingerprint = "chrome",
-        fakeDnsEnabled = false,
-        sniffingEnabled = false,
-        blockQuicUdp = false,
-        domainStrategy = "AsIs",
         happyEyeballsEnabled = false,
         echForceQuery = "none",
         awgJc = 0,
         awgJmin = 0,
         awgJmax = 0,
         warpNoisePreset = "off",
-        chainingMode = ChainingMode.NONE,
         dnsPoolStrategy = DnsPoolStrategy.SEQUENTIAL_FALLBACK,
         dnsIntegrityFilterEnabled = false,
         dnsTcpEnabled = false,
         dnsDotEnabled = false,
         dnsUdpEnabled = false,
-        appSplitTunnelMode = AppSplitTunnelMode.DISABLED,
-        strictUidIsolationEnabled = false,
         adaptiveFallbackEnabled = false,
-        socialPolicies = emptyMap(),
         experimentalModeEnabled = false
     )
 }

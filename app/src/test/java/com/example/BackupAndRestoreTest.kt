@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.Base64Compat
 import com.example.core.ConfigFingerprint
+import com.example.core.DirectRoutingMode
 import com.example.core.LuxyBackupManager
 import com.example.core.SubscriptionNodePreference
 import com.example.data.local.LuxyVpnDatabase
@@ -86,7 +87,7 @@ class BackupAndRestoreTest {
             passphrase = "correct horse",
             profiles = listOf(profile, passwordProfile),
             subscriptions = listOf(subscription),
-            settings = StabilitySettings(),
+            settings = StabilitySettings(selectedProfileId = profile.id, excludedAppPackages = setOf("com.example.local")),
             appVersion = "test"
         ).getOrThrow().document
 
@@ -100,12 +101,18 @@ class BackupAndRestoreTest {
 
         val envelope = JSONObject(rawBackup)
         assertEquals("luxynet-backup", envelope.getString("format"))
-        assertEquals(1, envelope.getInt("version"))
+        assertEquals(2, envelope.getInt("version"))
         assertEquals("PBKDF2WithHmacSHA256", envelope.getString("kdf"))
         assertEquals(100_000, envelope.getInt("iterations"))
         assertEquals("AES-256-GCM", envelope.getString("cipher"))
 
         val decrypted = decryptPayload(envelope, "correct horse")
+        val settingsJson = decrypted.getJSONObject("settings")
+        assertFalse(settingsJson.has("selectedProfileId"))
+        assertFalse(settingsJson.has("excludedAppPackages"))
+        assertEquals("AUTOMATIC", settingsJson.getString("directRoutingMode"))
+        assertTrue(settingsJson.getBoolean("bypassLan"))
+        assertTrue(settingsJson.getBoolean("blockAds"))
         val profileJson = decrypted.getJSONArray("manualProfiles").getJSONObject(0)
         listOf("latencyMs", "lastJitterMs", "lastTestedAt", "lastSuccessAt", "lastAttemptAt",
             "consecutiveFailures", "lastErrorCategory", "lastErrorMessage", "lastNetworkFingerprint",
@@ -164,13 +171,17 @@ class BackupAndRestoreTest {
                 manualConfigsEnabledForConnection = false,
                 language = "en",
                 theme = ThemeConfig(simpleMode = true, fontScale = 1.15f),
-                activeProfileId = manual.id
+                activeProfileId = manual.id,
+                directRoutingMode = DirectRoutingMode.IRAN_DIRECT,
+                bypassLan = false,
+                blockAds = false,
+                excludedAppPackages = setOf("com.example.source")
             )
         }
 
         val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "backup passphrase", "1.2.3")
             .getOrThrow().document
-        dataStore.updateSettings { StabilitySettings() }
+        dataStore.updateSettings { StabilitySettings(excludedAppPackages = setOf("com.example.target")) }
         // A fetched subscription node may already exist while a subscription is being restored.
         targetDb.serverProfileDao().upsert(
             subscribedNode.copy(id = "target-feed-node", canonicalFingerprint = subscribedNode.canonicalFingerprint)
@@ -203,6 +214,10 @@ class BackupAndRestoreTest {
         assertEquals("en", settings.language)
         assertEquals(ThemeConfig(simpleMode = true, fontScale = 1.15f), settings.theme)
         assertEquals(manual.id, settings.activeProfileId)
+        assertEquals(DirectRoutingMode.IRAN_DIRECT, settings.directRoutingMode)
+        assertFalse(settings.bypassLan)
+        assertFalse(settings.blockAds)
+        assertEquals(setOf("com.example.target"), settings.excludedAppPackages)
     }
 
     @Test
@@ -486,6 +501,24 @@ class BackupAndRestoreTest {
         assertEquals(settingsBefore, dataStore.settingsFlow.first())
     }
 
+    @Test
+    fun priorBackupVersionIsRejectedWithoutReplacingTheLibraryOrPreferences() = runBlocking {
+        val target = newDatabase()
+        val existing = realityProfile()
+        target.serverProfileDao().upsert(existing)
+        val before = StabilitySettings(directRoutingMode = DirectRoutingMode.PROXY_ALL, excludedAppPackages = setOf("com.example.local"))
+        dataStore.updateSettings { before }
+        val backup = LuxyBackupManager.exportEncryptedBackup(
+            "backup passphrase", emptyList(), emptyList(), StabilitySettings(), "test"
+        ).getOrThrow()
+        val unsupported = JSONObject(backup.document).put("version", 1).toString()
+
+        val result = BackupRepositoryHelper.restoreBackup(target, dataStore, unsupported, "backup passphrase")
+        assertEquals("Unsupported backup version", result.exceptionOrNull()?.message)
+        assertEquals(existing, target.serverProfileDao().getAll().single())
+        assertEquals(before, dataStore.settingsFlow.first())
+    }
+
     private fun canonical(value: Any): String = when (value) {
         is JSONObject -> value.keys().asSequence().sorted().joinToString(",", "{", "}") { key ->
             "${JSONObject.quote(key)}:${canonical(value.get(key))}"
@@ -523,7 +556,7 @@ class BackupAndRestoreTest {
         val key = deriveKey(passphrase, salt)
         val plaintext = Cipher.getInstance("AES/GCM/NoPadding").run {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            updateAAD("luxynet-backup|v1|PBKDF2WithHmacSHA256|100000".toByteArray(Charsets.UTF_8))
+            updateAAD("luxynet-backup|v2|PBKDF2WithHmacSHA256|100000".toByteArray(Charsets.UTF_8))
             doFinal(ciphertext)
         }
         return JSONObject(String(plaintext, Charsets.UTF_8))
@@ -535,7 +568,7 @@ class BackupAndRestoreTest {
         val key = deriveKey(passphrase, salt)
         val ciphertext = Cipher.getInstance("AES/GCM/NoPadding").run {
             init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-            updateAAD("luxynet-backup|v1|PBKDF2WithHmacSHA256|100000".toByteArray(Charsets.UTF_8))
+            updateAAD("luxynet-backup|v2|PBKDF2WithHmacSHA256|100000".toByteArray(Charsets.UTF_8))
             doFinal(payload.toString().toByteArray(Charsets.UTF_8))
         }
         return JSONObject(envelope.toString())

@@ -14,6 +14,7 @@ import android.net.LinkProperties
 import com.example.core.ExitCountryVerifier
 import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
+import com.example.core.DirectRoutingMode
 import com.example.core.AutomaticServerSelector.SelectionPlan
 import com.example.core.VpnMode
 import com.example.core.VpnPosture
@@ -195,7 +196,7 @@ class TunnelReliabilityAndReconnectTest {
         tunnelManager.connectCandidates(profiles, ConnectionTarget.country(selectedCountryCode))
         val attempt = awaitServiceStart(tunnelManager)
         assertEquals(profiles.first().id, tunnelManager.telemetry.value.activeNode?.id)
-        tunnelManager.onTunnelEstablished(attempt, readMode)
+        tunnelManager.onTunnelEstablished(attempt, readMode = readMode)
         withTimeout(5_000) { tunnelManager.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
         return attempt
     }
@@ -287,6 +288,67 @@ class TunnelReliabilityAndReconnectTest {
         val failed = withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.ERROR } }
         assertEquals(ConnectionTargetResolver.EXACT_UNAVAILABLE, failed.lastError)
         assertTrue(serviceStarts.tryReceive().isFailure)
+    }
+
+    @Test
+    fun livePolicyUsesPreparedSettingsAndExplicitReconnectUsesTheLatestExactTargetSettings() = runBlocking {
+        val exact = profile("traffic-rules-exact")
+        val sibling = profile("traffic-rules-sibling").copy(isPinned = true)
+        saveProfiles(exact, sibling)
+        repository.updateSettings { settings ->
+            ConnectionTarget.Exact(exact.id).applyTo(settings).copy(excludedAppPackages = setOf("com.example.old"))
+        }
+        val tm = createManager()
+        val request = tm.currentRequestId()
+        assertTrue(tm.connectSelectedTargetIfIdle(request) is SelectionPlan.Candidates)
+        val beforeAttempt = awaitServiceStart(tm)
+        val oldPolicy = checkNotNull(tm.tunSpec(beforeAttempt)).policy
+
+        repository.updateSettings {
+            it.copy(directRoutingMode = DirectRoutingMode.IRAN_DIRECT, bypassLan = false, blockAds = false,
+                excludedAppPackages = setOf("com.example.installed", "com.example.missing"))
+        }
+        enqueueCheck()
+        enqueueExit()
+        tm.onTunnelEstablished(beforeAttempt, appliedExcludedAppCount = 1)
+        val before = withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
+        assertEquals(oldPolicy, before.trafficPolicy)
+        assertFalse(oldPolicy.matches(repository.getSettings()))
+        assertEquals(1, before.appliedExcludedAppCount)
+        assertEquals(beforeAttempt, tm.currentAttemptId())
+        assertTrue(serviceStarts.tryReceive().isFailure)
+
+        val liveRequest = tm.currentRequestId()
+        repository.setProfileEnabled(exact.id, false)
+        assertEquals(ConnectionTargetResolver.ExactUnavailable(ConnectionTargetResolver.UnavailableReason.DISABLED),
+            tm.reconnectWithTrafficRules(liveRequest))
+        assertEquals(beforeAttempt, tm.currentAttemptId())
+        assertEquals(ConnectionState.CONNECTED, tm.telemetry.value.connectionState)
+        repository.setProfileEnabled(exact.id, true)
+
+        val candidates = tm.reconnectWithTrafficRules(liveRequest) as SelectionPlan.Candidates
+        assertEquals(listOf(exact.id), candidates.ordered.map { it.id })
+        val nextAttempt = awaitServiceStart(tm)
+        assertTrue(nextAttempt > beforeAttempt)
+        assertNull(tm.tunSpec(beforeAttempt))
+        assertNull(tm.reconnectWithTrafficRules(liveRequest))
+        assertTrue(serviceStarts.tryReceive().isFailure)
+
+        enqueueCheck()
+        enqueueExit()
+        tm.onTunnelEstablished(beforeAttempt, appliedExcludedAppCount = 99)
+        tm.onTunnelEstablished(nextAttempt, appliedExcludedAppCount = 1) { VpnMode(true, true) }
+        val active = withTimeout(5_000) { tm.telemetry.first { it.connectionState == ConnectionState.CONNECTED } }
+        assertEquals(exact.id, active.activeNode?.id)
+        assertEquals(DirectRoutingMode.IRAN_DIRECT, active.trafficPolicy?.directRoutingMode)
+        assertTrue(checkNotNull(active.trafficPolicy).matches(repository.getSettings()))
+        assertEquals(1, active.appliedExcludedAppCount)
+        assertEquals(true, active.lockdownEnabled)
+        assertNull(tm.reconnectWithTrafficRules(tm.currentRequestId()))
+        assertEquals(nextAttempt, tm.currentAttemptId())
+        assertTrue(tm.disconnectAndAwait())
+        assertNull(tm.telemetry.value.trafficPolicy)
+        assertEquals(0, tm.telemetry.value.appliedExcludedAppCount)
     }
 
     @Test

@@ -6,27 +6,19 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
-import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.data.model.AntiCensorshipPreset
+import com.example.core.DirectRoutingMode
 import com.example.core.ServerCountryResolver
-import com.example.data.model.AppSplitTunnelMode
-import com.example.data.model.ChainingMode
-import com.example.data.model.CountryPolicyEntry
+import com.example.data.model.AntiCensorshipPreset
 import com.example.data.model.DnsPoolStrategy
-import com.example.data.model.RoutingMode
-import com.example.data.model.RuleAction
-import com.example.data.model.SocialServiceId
 import com.example.data.model.StabilitySettings
 import com.example.data.model.ThemeCodec
 import com.example.data.model.ThemeConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.IOException
 
 // A missing file is a fresh install. A corrupt file must not widen the connection target.
@@ -44,7 +36,10 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         val SELECTED_PROFILE_ID = stringPreferencesKey("selected_profile_id")
         val THEME_CONFIG = stringPreferencesKey("theme_config")
         val LANGUAGE = stringPreferencesKey("language")
-        val ROUTING_MODE = stringPreferencesKey("routing_mode")
+        val DIRECT_ROUTING_MODE = stringPreferencesKey("direct_routing_mode")
+        val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
+        val BLOCK_ADS = booleanPreferencesKey("block_ads")
+        val EXCLUDED_APP_PACKAGES = stringSetPreferencesKey("excluded_app_packages")
         val AUTO_CONNECT_ON_LAUNCH = booleanPreferencesKey("auto_connect_on_launch")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val SMART_FAILOVER = booleanPreferencesKey("smart_failover")
@@ -69,13 +64,9 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         val NOISE_DELAY_MS = stringPreferencesKey("noise_delay_ms")
         val NOISE_APPLY_TO = stringPreferencesKey("noise_apply_to")
         val UTLS_FINGERPRINT = stringPreferencesKey("utls_fingerprint")
-        val FAKE_DNS_ENABLED = booleanPreferencesKey("fake_dns_enabled")
-        val SNIFFING_ENABLED = booleanPreferencesKey("sniffing_enabled")
-        val BLOCK_QUIC_UDP = booleanPreferencesKey("block_quic_udp")
         val XHTTP_MODE = stringPreferencesKey("xhttp_mode")
         val XHTTP_PADDING_BYTES = stringPreferencesKey("xhttp_padding_bytes")
         val DOH_SERVER_URL = stringPreferencesKey("doh_server_url")
-        val DOMAIN_STRATEGY = stringPreferencesKey("domain_strategy")
         val CIPHER_SUITES = stringPreferencesKey("cipher_suites")
         val FINAL_MASK_TYPE = stringPreferencesKey("final_mask_type")
         val ECH_ENABLED = booleanPreferencesKey("ech_enabled")
@@ -100,8 +91,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         val AWG_H3 = intPreferencesKey("awg_h3")
         val AWG_H4 = intPreferencesKey("awg_h4")
         val WARP_NOISE_PRESET = stringPreferencesKey("warp_noise_preset")
-        val CHAINING_MODE = stringPreferencesKey("chaining_mode")
-        val RELAY_NODE_ID = stringPreferencesKey("relay_node_id")
         val MIXED_CASE_SNI = booleanPreferencesKey("mixed_case_sni")
         val TLS_PADDING_ENABLED = booleanPreferencesKey("tls_padding_enabled")
         val REALITY_FRAGMENT_ENABLED = booleanPreferencesKey("reality_fragment_enabled")
@@ -114,9 +103,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         val DNS_TCP_ENABLED = booleanPreferencesKey("dns_tcp_enabled")
         val DNS_DOT_ENABLED = booleanPreferencesKey("dns_dot_enabled")
         val DNS_UDP_ENABLED = booleanPreferencesKey("dns_udp_enabled")
-        val APP_SPLIT_TUNNEL_MODE = stringPreferencesKey("app_split_tunnel_mode")
-        val SPLIT_TUNNEL_PACKAGES = stringPreferencesKey("split_tunnel_packages")
-        val STRICT_UID_ISOLATION = booleanPreferencesKey("strict_uid_isolation")
         val FLAG_SECURE_ENABLED = booleanPreferencesKey("flag_secure_enabled")
         val EXCLUDE_FROM_RECENTS = booleanPreferencesKey("exclude_from_recents")
         val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
@@ -124,14 +110,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         val ADAPTIVE_FALLBACK_ENABLED = booleanPreferencesKey("adaptive_fallback_enabled")
         val FAIL_CLOSED_ECH = booleanPreferencesKey("fail_closed_ech")
         val STALL_THRESHOLD_SEC = intPreferencesKey("stall_threshold_sec")
-        val DOMESTIC_BYPASS_ENABLED = booleanPreferencesKey("domestic_bypass_enabled")
-        val DOMESTIC_COUNTRY_CODE = stringPreferencesKey("domestic_country_code")
-        val BLOCK_ADS_ENABLED = booleanPreferencesKey("block_ads_enabled")
-        val BLOCK_PORN_ENABLED = booleanPreferencesKey("block_porn_enabled")
-        val SOCIAL_POLICIES_JSON = stringPreferencesKey("social_policies_json")
-        val COUNTRY_POLICIES_JSON = stringPreferencesKey("country_policies_json")
-        val GEO_DB_VERSION = stringPreferencesKey("geo_db_version")
-        val GEO_DB_LAST_UPDATED_AT = longPreferencesKey("geo_db_last_updated_at")
         val EXPERIMENTAL_MODE_ENABLED = booleanPreferencesKey("experimental_mode_enabled")
         val MANUAL_CONFIGS_ENABLED_FOR_CONNECTION = booleanPreferencesKey("manual_configs_enabled_for_connection")
         val DISMISSED_CLEANUP_KEYS = stringSetPreferencesKey("dismissed_cleanup_keys")
@@ -150,13 +128,19 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
         if (selectedProfile?.isBlank() == true || (selectedProfile != null && selectedCountry != null)) {
             throw SettingsUnavailableException()
         }
+        val directMode = prefs[Keys.DIRECT_ROUTING_MODE]?.let { stored ->
+            DirectRoutingMode.entries.firstOrNull { it.name == stored } ?: throw SettingsUnavailableException()
+        } ?: def.directRoutingMode
         return StabilitySettings(
             activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID],
             selectedCountryCode = selectedCountry,
             selectedProfileId = selectedProfile,
             theme = ThemeCodec.decode(prefs[Keys.THEME_CONFIG]) ?: ThemeConfig(),
             language = prefs[Keys.LANGUAGE] ?: def.language,
-            routingMode = RoutingMode.parse(prefs[Keys.ROUTING_MODE]),
+            directRoutingMode = directMode,
+            bypassLan = prefs[Keys.BYPASS_LAN] ?: def.bypassLan,
+            blockAds = prefs[Keys.BLOCK_ADS] ?: def.blockAds,
+            excludedAppPackages = prefs[Keys.EXCLUDED_APP_PACKAGES] ?: def.excludedAppPackages,
             autoConnectOnLaunch = prefs[Keys.AUTO_CONNECT_ON_LAUNCH] ?: def.autoConnectOnLaunch,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: def.autoReconnect,
             smartFailover = prefs[Keys.SMART_FAILOVER] ?: def.smartFailover,
@@ -181,13 +165,9 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             noiseDelayMs = prefs[Keys.NOISE_DELAY_MS] ?: def.noiseDelayMs,
             noiseApplyTo = prefs[Keys.NOISE_APPLY_TO] ?: def.noiseApplyTo,
             utlsFingerprint = prefs[Keys.UTLS_FINGERPRINT] ?: def.utlsFingerprint,
-            fakeDnsEnabled = prefs[Keys.FAKE_DNS_ENABLED] ?: def.fakeDnsEnabled,
-            sniffingEnabled = prefs[Keys.SNIFFING_ENABLED] ?: def.sniffingEnabled,
-            blockQuicUdp = prefs[Keys.BLOCK_QUIC_UDP] ?: def.blockQuicUdp,
             xhttpMode = prefs[Keys.XHTTP_MODE] ?: def.xhttpMode,
             xhttpPaddingBytes = prefs[Keys.XHTTP_PADDING_BYTES] ?: def.xhttpPaddingBytes,
             dohServerUrl = prefs[Keys.DOH_SERVER_URL] ?: def.dohServerUrl,
-            domainStrategy = prefs[Keys.DOMAIN_STRATEGY] ?: def.domainStrategy,
             cipherSuites = prefs[Keys.CIPHER_SUITES] ?: def.cipherSuites,
             finalMaskType = prefs[Keys.FINAL_MASK_TYPE] ?: def.finalMaskType,
             echEnabled = prefs[Keys.ECH_ENABLED] ?: def.echEnabled,
@@ -212,8 +192,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             awgH3 = prefs[Keys.AWG_H3] ?: def.awgH3,
             awgH4 = prefs[Keys.AWG_H4] ?: def.awgH4,
             warpNoisePreset = prefs[Keys.WARP_NOISE_PRESET] ?: def.warpNoisePreset,
-            chainingMode = ChainingMode.parse(prefs[Keys.CHAINING_MODE]),
-            relayNodeId = prefs[Keys.RELAY_NODE_ID],
             mixedCaseSni = prefs[Keys.MIXED_CASE_SNI] ?: def.mixedCaseSni,
             tlsPaddingEnabled = prefs[Keys.TLS_PADDING_ENABLED] ?: def.tlsPaddingEnabled,
             realityFragmentEnabled = prefs[Keys.REALITY_FRAGMENT_ENABLED] ?: def.realityFragmentEnabled,
@@ -226,9 +204,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             dnsTcpEnabled = prefs[Keys.DNS_TCP_ENABLED] ?: def.dnsTcpEnabled,
             dnsDotEnabled = prefs[Keys.DNS_DOT_ENABLED] ?: def.dnsDotEnabled,
             dnsUdpEnabled = prefs[Keys.DNS_UDP_ENABLED] ?: def.dnsUdpEnabled,
-            appSplitTunnelMode = AppSplitTunnelMode.parse(prefs[Keys.APP_SPLIT_TUNNEL_MODE]),
-            splitTunnelPackages = prefs[Keys.SPLIT_TUNNEL_PACKAGES] ?: def.splitTunnelPackages,
-            strictUidIsolationEnabled = prefs[Keys.STRICT_UID_ISOLATION] ?: def.strictUidIsolationEnabled,
             flagSecureEnabled = prefs[Keys.FLAG_SECURE_ENABLED] ?: def.flagSecureEnabled,
             excludeFromRecents = prefs[Keys.EXCLUDE_FROM_RECENTS] ?: def.excludeFromRecents,
             appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: def.appLockEnabled,
@@ -236,14 +211,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             adaptiveFallbackEnabled = prefs[Keys.ADAPTIVE_FALLBACK_ENABLED] ?: def.adaptiveFallbackEnabled,
             failClosedEch = prefs[Keys.FAIL_CLOSED_ECH] ?: def.failClosedEch,
             stallThresholdSec = prefs[Keys.STALL_THRESHOLD_SEC] ?: def.stallThresholdSec,
-            domesticBypassEnabled = prefs[Keys.DOMESTIC_BYPASS_ENABLED] ?: def.domesticBypassEnabled,
-            domesticCountryCode = prefs[Keys.DOMESTIC_COUNTRY_CODE] ?: def.domesticCountryCode,
-            blockAdsEnabled = prefs[Keys.BLOCK_ADS_ENABLED] ?: def.blockAdsEnabled,
-            blockPornEnabled = prefs[Keys.BLOCK_PORN_ENABLED] ?: def.blockPornEnabled,
-            socialPolicies = parseSocialPolicies(prefs[Keys.SOCIAL_POLICIES_JSON], def.socialPolicies),
-            countryPolicies = parseCountryPolicies(prefs[Keys.COUNTRY_POLICIES_JSON]),
-            geoDbVersion = prefs[Keys.GEO_DB_VERSION] ?: def.geoDbVersion,
-            geoDbLastUpdatedAt = prefs[Keys.GEO_DB_LAST_UPDATED_AT],
             experimentalModeEnabled = prefs[Keys.EXPERIMENTAL_MODE_ENABLED] ?: def.experimentalModeEnabled,
             manualConfigsEnabledForConnection = prefs[Keys.MANUAL_CONFIGS_ENABLED_FOR_CONNECTION] ?: def.manualConfigsEnabledForConnection,
             dismissedCleanupKeys = prefs[Keys.DISMISSED_CLEANUP_KEYS] ?: def.dismissedCleanupKeys
@@ -263,7 +230,10 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             if (normalizedCountry != null) prefs[Keys.SELECTED_COUNTRY_CODE] = normalizedCountry else prefs.remove(Keys.SELECTED_COUNTRY_CODE)
             prefs[Keys.THEME_CONFIG] = ThemeCodec.encode(next.theme)
             prefs[Keys.LANGUAGE] = next.language
-            prefs[Keys.ROUTING_MODE] = next.routingMode.name
+            prefs[Keys.DIRECT_ROUTING_MODE] = next.directRoutingMode.name
+            prefs[Keys.BYPASS_LAN] = next.bypassLan
+            prefs[Keys.BLOCK_ADS] = next.blockAds
+            prefs[Keys.EXCLUDED_APP_PACKAGES] = next.excludedAppPackages
             prefs[Keys.AUTO_CONNECT_ON_LAUNCH] = next.autoConnectOnLaunch
             prefs[Keys.AUTO_RECONNECT] = next.autoReconnect
             prefs[Keys.SMART_FAILOVER] = next.smartFailover
@@ -288,13 +258,9 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             prefs[Keys.NOISE_DELAY_MS] = next.noiseDelayMs
             prefs[Keys.NOISE_APPLY_TO] = next.noiseApplyTo
             prefs[Keys.UTLS_FINGERPRINT] = next.utlsFingerprint
-            prefs[Keys.FAKE_DNS_ENABLED] = next.fakeDnsEnabled
-            prefs[Keys.SNIFFING_ENABLED] = next.sniffingEnabled
-            prefs[Keys.BLOCK_QUIC_UDP] = next.blockQuicUdp
             prefs[Keys.XHTTP_MODE] = next.xhttpMode
             prefs[Keys.XHTTP_PADDING_BYTES] = next.xhttpPaddingBytes
             prefs[Keys.DOH_SERVER_URL] = next.dohServerUrl
-            prefs[Keys.DOMAIN_STRATEGY] = next.domainStrategy
             prefs[Keys.CIPHER_SUITES] = next.cipherSuites
             prefs[Keys.FINAL_MASK_TYPE] = next.finalMaskType
             prefs[Keys.ECH_ENABLED] = next.echEnabled
@@ -319,8 +285,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             prefs[Keys.AWG_H3] = next.awgH3
             prefs[Keys.AWG_H4] = next.awgH4
             prefs[Keys.WARP_NOISE_PRESET] = next.warpNoisePreset
-            prefs[Keys.CHAINING_MODE] = next.chainingMode.name
-            if (next.relayNodeId != null) prefs[Keys.RELAY_NODE_ID] = next.relayNodeId else prefs.remove(Keys.RELAY_NODE_ID)
             prefs[Keys.MIXED_CASE_SNI] = next.mixedCaseSni
             prefs[Keys.TLS_PADDING_ENABLED] = next.tlsPaddingEnabled
             prefs[Keys.REALITY_FRAGMENT_ENABLED] = next.realityFragmentEnabled
@@ -333,9 +297,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             prefs[Keys.DNS_TCP_ENABLED] = next.dnsTcpEnabled
             prefs[Keys.DNS_DOT_ENABLED] = next.dnsDotEnabled
             prefs[Keys.DNS_UDP_ENABLED] = next.dnsUdpEnabled
-            prefs[Keys.APP_SPLIT_TUNNEL_MODE] = next.appSplitTunnelMode.name
-            prefs[Keys.SPLIT_TUNNEL_PACKAGES] = next.splitTunnelPackages
-            prefs[Keys.STRICT_UID_ISOLATION] = next.strictUidIsolationEnabled
             prefs[Keys.FLAG_SECURE_ENABLED] = next.flagSecureEnabled
             prefs[Keys.EXCLUDE_FROM_RECENTS] = next.excludeFromRecents
             prefs[Keys.APP_LOCK_ENABLED] = next.appLockEnabled
@@ -343,18 +304,6 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
             prefs[Keys.ADAPTIVE_FALLBACK_ENABLED] = next.adaptiveFallbackEnabled
             prefs[Keys.FAIL_CLOSED_ECH] = next.failClosedEch
             prefs[Keys.STALL_THRESHOLD_SEC] = next.stallThresholdSec
-            prefs[Keys.DOMESTIC_BYPASS_ENABLED] = next.domesticBypassEnabled
-            prefs[Keys.DOMESTIC_COUNTRY_CODE] = next.domesticCountryCode
-            prefs[Keys.BLOCK_ADS_ENABLED] = next.blockAdsEnabled
-            prefs[Keys.BLOCK_PORN_ENABLED] = next.blockPornEnabled
-            prefs[Keys.SOCIAL_POLICIES_JSON] = encodeSocialPolicies(next.socialPolicies)
-            prefs[Keys.COUNTRY_POLICIES_JSON] = encodeCountryPolicies(next.countryPolicies)
-            prefs[Keys.GEO_DB_VERSION] = next.geoDbVersion
-            if (next.geoDbLastUpdatedAt != null) {
-                prefs[Keys.GEO_DB_LAST_UPDATED_AT] = next.geoDbLastUpdatedAt
-            } else {
-                prefs.remove(Keys.GEO_DB_LAST_UPDATED_AT)
-            }
             prefs[Keys.EXPERIMENTAL_MODE_ENABLED] = next.experimentalModeEnabled
             prefs[Keys.DISMISSED_CLEANUP_KEYS] = next.dismissedCleanupKeys
             prefs[Keys.MANUAL_CONFIGS_ENABLED_FOR_CONNECTION] = next.manualConfigsEnabledForConnection
@@ -368,56 +317,5 @@ class SettingsDataStore internal constructor(private val dataStore: DataStore<Pr
                 current.selectedProfileId == expected.selectedProfileId
             ) current.copy(activeProfileId = replacement) else current
         }
-    }
-
-    private fun parseSocialPolicies(
-        rawJson: String?,
-        defaults: Map<SocialServiceId, RuleAction>
-    ): Map<SocialServiceId, RuleAction> {
-        if (rawJson.isNullOrBlank()) return defaults
-        return try {
-            val obj = JSONObject(rawJson)
-            val result = defaults.toMutableMap()
-            SocialServiceId.entries.forEach { svc ->
-                val rawVal = obj.optString(svc.id, "")
-                if (rawVal.isNotBlank()) {
-                    result[svc] = RuleAction.parse(rawVal)
-                }
-            }
-            result
-        } catch (_: Exception) {
-            defaults
-        }
-    }
-
-    private fun encodeSocialPolicies(map: Map<SocialServiceId, RuleAction>): String {
-        val obj = JSONObject()
-        map.forEach { (svc, action) -> obj.put(svc.id, action.name) }
-        return obj.toString()
-    }
-
-    private fun parseCountryPolicies(rawJson: String?): List<CountryPolicyEntry> {
-        if (rawJson.isNullOrBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(rawJson)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val code = obj.optString("code", "").trim().uppercase()
-                    val action = RuleAction.parse(obj.optString("action", "DIRECT"))
-                    if (code.length == 2) add(CountryPolicyEntry(code, action))
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun encodeCountryPolicies(list: List<CountryPolicyEntry>): String {
-        val arr = JSONArray()
-        list.forEach { entry ->
-            arr.put(JSONObject().put("code", entry.code).put("action", entry.action.name))
-        }
-        return arr.toString()
     }
 }

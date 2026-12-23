@@ -122,6 +122,9 @@ internal data class PendingRestoreSettings(
     val language: String,
     val themeJson: String,
     val activeProfileId: String?,
+    val directRoutingMode: String,
+    val bypassLan: Boolean,
+    val blockAds: Boolean,
     @PrimaryKey val id: Int = 0
 )
 
@@ -145,21 +148,6 @@ data class DeletedProfileBackupEntity(
     val expiresAt: Long,
     val sourceType: String = SourceType.MANUAL.name,
     val subscriptionId: String? = null
-)
-
-@Entity(
-    tableName = "routing_rules",
-    indices = [Index(value = ["managedKey"], name = "index_routing_rules_managedKey")]
-)
-data class RoutingRuleEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
-    val name: String,
-    val matchType: String,
-    val pattern: String,
-    val action: String,
-    val isEnabled: Boolean = true,
-    val priority: Int = 100,
-    val managedKey: String? = null
 )
 
 @Entity(

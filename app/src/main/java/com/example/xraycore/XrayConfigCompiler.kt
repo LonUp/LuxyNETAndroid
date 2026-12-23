@@ -1,12 +1,11 @@
 package com.example.xraycore
 
 import com.example.core.ClientPolicy
-import com.example.data.local.RoutingRuleEntity
+import com.example.core.EffectiveTrafficPolicy
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.NodeFeatureOverrides
 import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
-import com.example.data.model.StabilitySettings
 import com.example.data.model.TransportType
 import org.json.JSONArray
 import org.json.JSONObject
@@ -105,21 +104,16 @@ internal object XrayConfigCompiler {
             .put("settings", outboundSettings).put("streamSettings", stream)
     }
 
-    /** Old routing/relay arguments are never executed, even for persisted experimental settings. */
-    @Suppress("UNUSED_PARAMETER")
     fun compileXrayConfigObject(
         node: ServerProfileEntity?,
-        settings: StabilitySettings,
-        rules: List<RoutingRuleEntity>,
-        relayNode: ServerProfileEntity? = null,
-        verificationEndpoint: VerificationEndpoint
+        policy: EffectiveTrafficPolicy,
+        verificationEndpoint: VerificationEndpoint,
+        mtu: Int
     ): JSONObject {
         requireNotNull(node) { "No server profile selected" }
         require(ClientPolicy.isSupported(node)) {
             "${node.protocol} profile is not supported: insecure or experimental features are disabled"
         }
-        val baseline = ClientPolicy.settings(settings)
-        val country = BuiltInRegion.country()
         return JSONObject().apply {
             put("log", JSONObject().put("access", "none").put("error", "")
                 .put("loglevel", "warning").put("dnsLog", false))
@@ -133,28 +127,19 @@ internal object XrayConfigCompiler {
                 .put("system", JSONObject()
                     .put("statsOutboundUplink", true)
                     .put("statsOutboundDownlink", true)))
-            put("dns", BuiltInNetworkDefaults.dns(country))
+            put("dns", BuiltInNetworkDefaults.dns(policy))
             put("inbounds", JSONArray()
                 .put(JSONObject().put("tag", "tun-in").put("protocol", "tun")
-                    .put("settings", JSONObject().put("name", "luxy0").put("MTU", baseline.mtu))
+                    .put("settings", JSONObject().put("name", "luxy0").put("MTU", mtu))
                     .put("sniffing", BuiltInNetworkDefaults.sniffing()))
                 .put(verificationInbound("connection-check", verificationEndpoint)))
             // Xray selects its first outbound when no routing rule matches.
             val outbounds = JSONArray().put(buildOutbound(node))
-            BuiltInNetworkDefaults.supportingOutbounds().forEach { outbounds.put(it) }
+            BuiltInNetworkDefaults.supportingOutbounds(policy).forEach { outbounds.put(it) }
             put("outbounds", outbounds)
-            put("routing", BuiltInNetworkDefaults.routing(country))
+            put("routing", BuiltInNetworkDefaults.routing(policy))
         }
     }
-
-    fun compileXrayConfig(
-        node: ServerProfileEntity?,
-        settings: StabilitySettings,
-        rules: List<RoutingRuleEntity>,
-        verificationEndpoint: VerificationEndpoint
-    ): String = compileXrayConfigObject(
-        node, settings, rules, verificationEndpoint = verificationEndpoint
-    ).toString()
 
     /**
      * Compiles an isolated loopback-SOCKS probe config (no TUN inbound, no DNS hijack)

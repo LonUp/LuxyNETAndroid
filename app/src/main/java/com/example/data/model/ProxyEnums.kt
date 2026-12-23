@@ -80,41 +80,6 @@ enum class SecurityType(val label: String) {
     }
 }
 
-enum class RoutingMode(val label: String, val description: String) {
-    RULE_BASED("Smart Rules", "Apply domain & CIDR rules automatically"),
-    BYPASS_LAN("Bypass LAN", "Direct private networks, tunnel everything else"),
-    GLOBAL("Global Tunnel", "Route all device traffic through active node");
-
-    companion object {
-        fun parse(value: String?): RoutingMode =
-            entries.firstOrNull { it.name == value?.trim()?.uppercase() } ?: RULE_BASED
-    }
-}
-
-enum class RuleMatchType(val label: String) {
-    IP_CIDR("IP / CIDR"),
-    DOMAIN_SUFFIX("Domain Suffix"),
-    DOMAIN_KEYWORD("Keyword"),
-    GEOIP("GeoIP"),
-    GEOSITE("GeoSite");
-
-    companion object {
-        fun parse(value: String?): RuleMatchType =
-            entries.firstOrNull { it.name == value?.trim()?.uppercase() } ?: DOMAIN_SUFFIX
-    }
-}
-
-enum class RuleAction(val label: String) {
-    PROXY("Proxy"),
-    DIRECT("Direct"),
-    BLOCK("Block");
-
-    companion object {
-        fun parse(value: String?): RuleAction =
-            entries.firstOrNull { it.name == value?.trim()?.uppercase() } ?: PROXY
-    }
-}
-
 enum class ThemeMode(val label: String) {
     DARK("Dark"),
     LIGHT("Light"),
@@ -195,18 +160,6 @@ enum class NodeSortOrder(val label: String) {
     PROTOCOL("Protocol")
 }
 
-enum class ChainingMode(val label: String, val summary: String) {
-    NONE("Single Hop", "Direct connection through active node"),
-    WARP_TO_PROXY("WARP → Proxy", "Active proxy outbound dials through WARP/AWG tunnel"),
-    PROXY_TO_WARP("Proxy → WARP", "WARP exits via active proxy for a clean CDN/Cloudflare egress IP"),
-    NODE_TO_NODE("Node → Node", "Active node routes through a selected relay node outbound");
-
-    companion object {
-        fun parse(value: String?): ChainingMode =
-            entries.firstOrNull { it.name == value?.trim()?.uppercase() } ?: NONE
-    }
-}
-
 enum class DatagramShapingPreset(val key: String, val label: String) {
     OFF("off", "Off"),
     RAW("raw", "Raw"),
@@ -239,17 +192,6 @@ enum class DnsPoolStrategy(val label: String, val key: String, val description: 
     }
 }
 
-enum class AppSplitTunnelMode(val label: String, val summary: String) {
-    DISABLED("All Apps", "Route all non-loopback apps through active rules"),
-    ALLOWLIST("Only Selected", "Allow only listed apps; reject/bypass all others"),
-    BLOCKLIST("Bypass Selected", "Bypass listed apps directly outside tunnel");
-
-    companion object {
-        fun parse(value: String?): AppSplitTunnelMode =
-            entries.firstOrNull { it.name == value?.trim()?.uppercase() } ?: DISABLED
-    }
-}
-
 enum class StallSensitivity(val label: String, val thresholdSec: Int) {
     FAST("Fast (6s)", 6),
     BALANCED("Balanced (8s)", 8),
@@ -268,55 +210,6 @@ enum class ProtocolFormKind(val label: String, val underlying: ProxyProtocol) {
     MASQUE("MASQUE", ProxyProtocol.MASQUE),
     DNSTT("DNSTT", ProxyProtocol.DNSTT),
     MASTERDNS("MasterDNS", ProxyProtocol.MASTERDNS)
-}
-
-enum class SocialServiceId(
-    val id: String,
-    val label: String,
-    val geositeTag: String,
-    val geoipTag: String?,
-    val domains: List<String>
-) {
-    TELEGRAM(
-        "telegram",
-        "Telegram",
-        "telegram",
-        "telegram",
-        listOf("t.me", "telegram.org", "telegram.me", "tdesktop.com", "telesco.pe", "tg.dev")
-    ),
-    YOUTUBE(
-        "youtube",
-        "YouTube",
-        "youtube",
-        null,
-        listOf("youtube.com", "youtu.be", "ytimg.com", "googlevideo.com", "youtubei.googleapis.com")
-    ),
-    INSTAGRAM(
-        "instagram",
-        "Instagram",
-        "instagram",
-        null,
-        listOf("instagram.com", "cdninstagram.com", "ig.me")
-    ),
-    WHATSAPP(
-        "whatsapp",
-        "WhatsApp",
-        "whatsapp",
-        null,
-        listOf("whatsapp.com", "whatsapp.net", "wa.me")
-    ),
-    TWITTER(
-        "twitter",
-        "X / Twitter",
-        "twitter",
-        null,
-        listOf("twitter.com", "x.com", "twimg.com", "t.co")
-    );
-
-    companion object {
-        fun fromId(raw: String): SocialServiceId? =
-            entries.firstOrNull { it.id.equals(raw.trim(), ignoreCase = true) }
-    }
 }
 
 enum class SpeedTestMode(val label: String) {

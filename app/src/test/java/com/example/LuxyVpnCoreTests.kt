@@ -1,31 +1,15 @@
 package com.example
 
 import com.example.core.EncryptedConfigVault
-import com.example.core.GeoRulesEngine
 import com.example.core.ProxyUriParser
 import com.example.core.RawXrayJsonSanitizer
 import com.example.core.VaultImportResult
-import com.example.data.local.RoutingRuleEntity
 import com.example.data.local.ServerProfileEntity
-import com.example.data.model.ChainingMode
-import com.example.data.model.ConnectionState
-import com.example.data.model.CountryPolicyEntry
 import com.example.data.model.ProxyProtocol
-import com.example.data.model.RoutingMode
-import com.example.data.model.RuleAction
-import com.example.data.model.RuleMatchType
 import com.example.data.model.SecurityType
-import com.example.data.model.SocialServiceId
-import com.example.data.model.StabilitySettings
-import com.example.xraycore.XrayConfigCompiler
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
@@ -139,23 +123,6 @@ class LuxyVpnCoreTests {
         assertFalse(EncryptedConfigVault.isVaultPayload(oversized))
         val rejected = EncryptedConfigVault.importVault(oversized) as VaultImportResult.Error
         assertEquals(com.example.core.ImportInput.TOO_LARGE, rejected.reason)
-    }
-
-    @Test
-    fun storedManagedRulesRemainMigrationDataNotExecutableConfiguration() {
-        val settings = StabilitySettings(
-            domesticBypassEnabled = true, domesticCountryCode = "IR", blockAdsEnabled = true,
-            socialPolicies = mapOf(SocialServiceId.YOUTUBE to RuleAction.BLOCK)
-        )
-        val rules = GeoRulesEngine.buildManagedGeoRules(settings, emptyList())
-        assertTrue(rules.isNotEmpty())
-        val compiled = XrayConfigCompiler.compileXrayConfigObject(
-            sampleVlessNode(), settings, rules, verificationEndpoint = configTestEndpoint
-        )
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(
-            sampleVlessNode(), StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
-        )
-        assertEquals(baseline.toString(), compiled.toString())
     }
 
 }

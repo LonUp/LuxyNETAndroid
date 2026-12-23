@@ -1,19 +1,8 @@
 package com.example.data.model
 
+import com.example.core.DirectRoutingMode
+import com.example.core.EffectiveTrafficPolicy
 import com.example.data.local.ServerProfileEntity
-
-data class CountryPolicyEntry(
-    val code: String,
-    val action: RuleAction
-)
-
-data class GeoDatabaseStatus(
-    val geoipVersion: String,
-    val geositeVersion: String,
-    val lastCheckedAt: Long?,
-    val builtInRuleCount: Int,
-    val source: String
-)
 
 /** Which phases a run executes. Individual phases are what the UI exposes as Ping/Download/Upload. */
 enum class SpeedTestAction(val label: String) {
@@ -88,6 +77,9 @@ data class TunnelTelemetry(
     val dualStackRoutesPresent: Boolean? = null,
     val alwaysOnEnabled: Boolean? = null,
     val lockdownEnabled: Boolean? = null,
+    val trafficPolicy: EffectiveTrafficPolicy? = null,
+    /** User exclusions accepted by Android for this TUN, excluding LuxyNet itself. */
+    val appliedExcludedAppCount: Int = 0,
     val verificationState: VerificationState = VerificationState.IDLE,
     val lastErrorCategory: ErrorCategory = ErrorCategory.NONE,
     val lastErrorTechnicalDetail: String? = null,
@@ -102,7 +94,10 @@ data class StabilitySettings(
     val selectedProfileId: String? = null,
     val theme: ThemeConfig = ThemeConfig(),
     val language: String = "fa",
-    val routingMode: RoutingMode = RoutingMode.RULE_BASED,
+    val directRoutingMode: DirectRoutingMode = DirectRoutingMode.AUTOMATIC,
+    val bypassLan: Boolean = true,
+    val blockAds: Boolean = true,
+    val excludedAppPackages: Set<String> = emptySet(),
     val autoConnectOnLaunch: Boolean = false,
     val autoReconnect: Boolean = true,
     val smartFailover: Boolean = true,
@@ -127,13 +122,9 @@ data class StabilitySettings(
     val noiseDelayMs: String = "10-20",
     val noiseApplyTo: String = "ip",
     val utlsFingerprint: String = "randomized",
-    val fakeDnsEnabled: Boolean = true,
-    val sniffingEnabled: Boolean = true,
-    val blockQuicUdp: Boolean = true,
     val xhttpMode: String = "auto",
     val xhttpPaddingBytes: String = "100-1000",
     val dohServerUrl: String = "https://cloudflare-dns.com/dns-query",
-    val domainStrategy: String = "IPIfNonMatch",
     val cipherSuites: String = "",
     val finalMaskType: String = "none",
     val echEnabled: Boolean = false,
@@ -158,8 +149,6 @@ data class StabilitySettings(
     val awgH3: Int = 3,
     val awgH4: Int = 4,
     val warpNoisePreset: String = "quic",
-    val chainingMode: ChainingMode = ChainingMode.NONE,
-    val relayNodeId: String? = null,
     val mixedCaseSni: Boolean = false,
     val tlsPaddingEnabled: Boolean = false,
     val realityFragmentEnabled: Boolean = false,
@@ -172,9 +161,6 @@ data class StabilitySettings(
     val dnsTcpEnabled: Boolean = true,
     val dnsDotEnabled: Boolean = true,
     val dnsUdpEnabled: Boolean = true,
-    val appSplitTunnelMode: AppSplitTunnelMode = AppSplitTunnelMode.DISABLED,
-    val splitTunnelPackages: String = "",
-    val strictUidIsolationEnabled: Boolean = true,
     val flagSecureEnabled: Boolean = false,
     val excludeFromRecents: Boolean = false,
     val appLockEnabled: Boolean = false,
@@ -182,67 +168,7 @@ data class StabilitySettings(
     val adaptiveFallbackEnabled: Boolean = true,
     val failClosedEch: Boolean = false,
     val stallThresholdSec: Int = 8,
-    val domesticBypassEnabled: Boolean = false,
-    val domesticCountryCode: String = "IR",
-    val blockAdsEnabled: Boolean = false,
-    val blockPornEnabled: Boolean = false,
-    val socialPolicies: Map<SocialServiceId, RuleAction> = mapOf(
-        SocialServiceId.TELEGRAM to RuleAction.PROXY,
-        SocialServiceId.YOUTUBE to RuleAction.PROXY,
-        SocialServiceId.INSTAGRAM to RuleAction.PROXY,
-        SocialServiceId.WHATSAPP to RuleAction.PROXY,
-        SocialServiceId.TWITTER to RuleAction.PROXY
-    ),
-    val countryPolicies: List<CountryPolicyEntry> = emptyList(),
-    val geoDbVersion: String = "2026.11-built-in",
-    val geoDbLastUpdatedAt: Long? = null,
     val experimentalModeEnabled: Boolean = false,
     val manualConfigsEnabledForConnection: Boolean = true,
     val dismissedCleanupKeys: Set<String> = emptySet()
-) {
-    /**
-     * Non-destructive baseline projection: when [experimentalModeEnabled] is false,
-     * returns a clean standard Xray configuration with all experimental framing,
-     * padding, ECH fail-closed, chaining, AWG shaping, and adaptive escalation disabled
-     * without mutating any persisted user sub-settings.
-     */
-    fun asEffectiveBaseline(): StabilitySettings {
-        if (experimentalModeEnabled) return this
-        return copy(
-            antiCensorshipPreset = AntiCensorshipPreset.DIRECT_LOW_LATENCY,
-            tlsFragmentEnabled = false,
-            realityFragmentEnabled = false,
-            fragmentHost = "",
-            fragmentMaxSplit = "",
-            noiseEnabled = false,
-            mixedCaseSni = false,
-            tlsPaddingEnabled = false,
-            utlsFingerprint = "chrome",
-            cipherSuites = "",
-            finalMaskType = "none",
-            echEnabled = false,
-            echConfigList = "",
-            echForceQuery = "none",
-            failClosedEch = false,
-            allowUnencryptedVless = false,
-            chainingMode = ChainingMode.NONE,
-            relayNodeId = null,
-            awgJc = 0,
-            awgJmin = 0,
-            awgJmax = 0,
-            awgS1 = 0,
-            awgS2 = 0,
-            awgH1 = 1,
-            awgH2 = 2,
-            awgH3 = 3,
-            awgH4 = 4,
-            warpNoisePreset = "off",
-            happyEyeballsEnabled = false,
-            tcpHandshakeTimeoutMs = 4000,
-            tlsHandshakeTimeoutMs = 4000,
-            dnsPoolStrategy = DnsPoolStrategy.SEQUENTIAL_FALLBACK,
-            dnsIntegrityFilterEnabled = false,
-            adaptiveFallbackEnabled = false
-        )
-    }
-}
+)

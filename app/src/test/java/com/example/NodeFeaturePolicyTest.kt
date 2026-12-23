@@ -7,7 +7,6 @@ import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TriState
-import com.example.xraycore.XrayConfigCompiler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,19 +37,18 @@ class NodeFeaturePolicyTest {
 
     @Test
     fun compilerNeverEnablesMuxOnXhttp() {
-        val compiled = XrayConfigCompiler.compileXrayConfigObject(
+        val compiled = compileTestTunnelConfig(
             vless(transport = "XHTTP"),
-            StabilitySettings(experimentalModeEnabled = true, muxEnabled = true), emptyList(),
-            verificationEndpoint = configTestEndpoint
+            StabilitySettings(experimentalModeEnabled = true, muxEnabled = true)
         )
         assertFalse(compiled.getJSONArray("outbounds").getJSONObject(0).has("mux"))
     }
 
     @Test
     fun compilerNeverEnablesMuxFromSavedGlobalSettings() {
-        val compiled = XrayConfigCompiler.compileXrayConfigObject(
+        val compiled = compileTestTunnelConfig(
             vless(overrides = NodeFeatureOverrides(mux = TriState.OFF)),
-            StabilitySettings(muxEnabled = true), emptyList(), verificationEndpoint = configTestEndpoint
+            StabilitySettings(muxEnabled = true)
         )
         assertFalse(compiled.getJSONArray("outbounds").getJSONObject(0).has("mux"))
     }
@@ -60,9 +58,7 @@ class NodeFeaturePolicyTest {
         val node = vless(overrides = NodeFeatureOverrides(fragment = TriState.ON, fragmentLength = "3-8"))
         assertFalse(ClientPolicy.isSupported(node))
         assertTrue(runCatching {
-            XrayConfigCompiler.compileXrayConfigObject(
-                node, StabilitySettings(experimentalModeEnabled = true), emptyList(), verificationEndpoint = configTestEndpoint
-            )
+            compileTestTunnelConfig(node, StabilitySettings(experimentalModeEnabled = true))
         }.isFailure)
     }
 
@@ -74,9 +70,9 @@ class NodeFeaturePolicyTest {
 
     @Test
     fun visionFlowNeverEnablesMux() {
-        val compiled = XrayConfigCompiler.compileXrayConfigObject(
+        val compiled = compileTestTunnelConfig(
             vless(flow = "xtls-rprx-vision", overrides = NodeFeatureOverrides(mux = TriState.ON)),
-            StabilitySettings(muxEnabled = true), emptyList(), verificationEndpoint = configTestEndpoint
+            StabilitySettings(muxEnabled = true)
         )
         assertFalse(compiled.getJSONArray("outbounds").getJSONObject(0).has("mux"))
     }
@@ -90,10 +86,9 @@ class NodeFeaturePolicyTest {
     @Test
     fun legacyMuxOverrideCannotTurnMuxBackOn() {
         for (choice in TriState.entries) {
-            val compiled = XrayConfigCompiler.compileXrayConfigObject(
+            val compiled = compileTestTunnelConfig(
                 vless(overrides = NodeFeatureOverrides(mux = choice, muxConcurrency = 4)),
-                StabilitySettings(experimentalModeEnabled = true, muxEnabled = true), emptyList(),
-                verificationEndpoint = configTestEndpoint
+                StabilitySettings(experimentalModeEnabled = true, muxEnabled = true)
             )
             assertFalse(compiled.getJSONArray("outbounds").getJSONObject(0).has("mux"))
         }

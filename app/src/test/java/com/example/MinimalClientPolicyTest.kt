@@ -1,16 +1,12 @@
 package com.example
 
 import com.example.core.ClientPolicy
+import com.example.core.DirectRoutingMode
 import com.example.core.ProtocolGuardrails
-import com.example.data.local.RoutingRuleEntity
 import com.example.data.local.ServerProfileEntity
-import com.example.data.model.AppSplitTunnelMode
-import com.example.data.model.ChainingMode
 import com.example.data.model.NodeFeatureOverrides
-import com.example.data.model.RoutingMode
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TriState
-import com.example.xraycore.XrayConfigCompiler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -63,9 +59,8 @@ class MinimalClientPolicyTest {
         for (profile in rejected) {
             assertFalse(ClientPolicy.isSupported(profile))
             assertTrue(runCatching {
-                XrayConfigCompiler.compileXrayConfigObject(profile,
-                    StabilitySettings(experimentalModeEnabled = true, allowUnencryptedVless = true),
-                    emptyList(), verificationEndpoint = configTestEndpoint)
+                 compileTestTunnelConfig(profile,
+                     StabilitySettings(experimentalModeEnabled = true, allowUnencryptedVless = true))
             }.isFailure)
         }
     }
@@ -86,19 +81,19 @@ class MinimalClientPolicyTest {
             experimentalModeEnabled = true, allowUnencryptedVless = true, muxEnabled = true,
             tlsFragmentEnabled = true, noiseEnabled = true, echEnabled = true, finalMaskType = "sudoku",
             adaptiveFallbackEnabled = true, smartFailover = true, autoConnectOnLaunch = true,
-            autoReconnect = true, probeIntervalSec = 5, fakeDnsEnabled = true, sniffingEnabled = true,
-            blockQuicUdp = true, routingMode = RoutingMode.BYPASS_LAN, chainingMode = ChainingMode.WARP_TO_PROXY,
-            relayNodeId = "old-relay", appSplitTunnelMode = AppSplitTunnelMode.BLOCKLIST,
-            splitTunnelPackages = "com.example.old", domesticBypassEnabled = true, blockAdsEnabled = true
+            autoReconnect = true, probeIntervalSec = 5,
+            directRoutingMode = DirectRoutingMode.IRAN_DIRECT, bypassLan = false, blockAds = false,
+            excludedAppPackages = setOf("com.example.excluded")
         )
         val baseline = ClientPolicy.settings(stored)
         assertEquals(stored.activeProfileId, baseline.activeProfileId)
         assertEquals("GB", baseline.selectedCountryCode)
         assertEquals(stored.theme, baseline.theme)
         assertEquals(stored.subscriptionUserAgent, baseline.subscriptionUserAgent)
-        assertEquals(RoutingMode.GLOBAL, baseline.routingMode)
-        assertEquals(ChainingMode.NONE, baseline.chainingMode)
-        assertEquals(AppSplitTunnelMode.DISABLED, baseline.appSplitTunnelMode)
+        assertEquals(stored.directRoutingMode, baseline.directRoutingMode)
+        assertFalse(baseline.bypassLan)
+        assertFalse(baseline.blockAds)
+        assertEquals(stored.excludedAppPackages, baseline.excludedAppPackages)
         assertEquals(0, baseline.probeIntervalSec)
         assertFalse(baseline.experimentalModeEnabled)
         assertFalse(baseline.allowUnencryptedVless)
@@ -110,25 +105,15 @@ class MinimalClientPolicyTest {
         assertFalse(baseline.tlsFragmentEnabled)
         assertFalse(baseline.noiseEnabled)
         assertFalse(baseline.echEnabled)
-        assertFalse(baseline.fakeDnsEnabled)
-        assertFalse(baseline.sniffingEnabled)
-        assertFalse(baseline.blockQuicUdp)
-        assertFalse(baseline.domesticBypassEnabled)
-        assertFalse(baseline.blockAdsEnabled)
-        assertTrue(baseline.countryPolicies.isEmpty())
-        assertTrue(baseline.socialPolicies.isEmpty())
         assertEquals(baseline, ClientPolicy.settings(baseline))
         assertTrue("projection must not mutate stored settings", stored.experimentalModeEnabled)
     }
 
     @Test
-    fun oldRulesRelaysAndSettingsCannotExecuteInCompiledConfig() {
-        val root = XrayConfigCompiler.compileXrayConfigObject(
+    fun oldExperimentalSettingsCannotExecuteInCompiledConfig() {
+        val root = compileTestTunnelConfig(
             vless, StabilitySettings(experimentalModeEnabled = true, tlsFragmentEnabled = true,
-                noiseEnabled = true, echEnabled = true, chainingMode = ChainingMode.NODE_TO_NODE,
-                relayNodeId = "relay", muxEnabled = true),
-            listOf(RoutingRuleEntity(name = "Old bypass", matchType = "DOMAIN_SUFFIX",
-                 pattern = "example.com", action = "DIRECT")), vless.copy(id = "relay"), configTestEndpoint
+                noiseEnabled = true, echEnabled = true, muxEnabled = true)
         )
         val outbounds = root.getJSONArray("outbounds")
         val outbound = outbounds.getJSONObject(0)
@@ -138,9 +123,7 @@ class MinimalClientPolicyTest {
         assertFalse(stream.has("sockopt"))
         assertFalse(stream.has("finalmask"))
         assertFalse(stream.getJSONObject("tlsSettings").has("echConfigList"))
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(
-            vless, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
-        )
+        val baseline = compileTestTunnelConfig(vless)
         assertEquals(baseline.toString(), root.toString())
         assertFalse(root.has("fakedns"))
         assertFalse(root.has("experimentalMode"))

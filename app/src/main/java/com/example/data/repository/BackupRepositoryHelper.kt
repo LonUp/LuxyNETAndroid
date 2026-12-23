@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.example.core.BackupExport
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
+import com.example.core.DirectRoutingMode
 import com.example.core.CountryDetector
 import com.example.core.LuxyBackupManager
 import com.example.core.ServerCountryResolver
@@ -244,7 +245,10 @@ object BackupRepositoryHelper {
                 manualConfigsEnabledForConnection = settings.manualConfigsEnabledForConnection,
                 language = settings.language.takeIf { it in LocaleManager.available } ?: LocaleManager.DEFAULT_TAG,
                 themeJson = ThemeCodec.encode(ThemeCodec.normalize(settings.theme)),
-                activeProfileId = settings.activeProfileId?.let(restoredProfileIds::get)
+                activeProfileId = settings.activeProfileId?.let(restoredProfileIds::get),
+                directRoutingMode = settings.directRoutingMode.name,
+                bypassLan = settings.bypassLan,
+                blockAds = settings.blockAds
             )
             db.pendingRestoreSettingsDao().save(toApply)
             // Same-URL restores can replace node preferences as well. A fetch begun before
@@ -288,6 +292,9 @@ object BackupRepositoryHelper {
                     manualConfigsEnabledForConnection = pending.manualConfigsEnabledForConnection,
                     language = pending.language,
                     theme = theme,
+                    directRoutingMode = DirectRoutingMode.valueOf(pending.directRoutingMode),
+                    bypassLan = pending.bypassLan,
+                    blockAds = pending.blockAds,
                     activeProfileId = activeId ?: current.activeProfileId
                 )
             }

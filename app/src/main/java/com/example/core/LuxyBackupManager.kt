@@ -30,6 +30,9 @@ data class BackupSettings(
     val manualConfigsEnabledForConnection: Boolean,
     val language: String,
     val theme: ThemeConfig,
+    val directRoutingMode: DirectRoutingMode,
+    val bypassLan: Boolean,
+    val blockAds: Boolean,
     /** Present only when the active profile is included in the portable manual profile list. */
     val activeProfileId: String? = null
 )
@@ -51,7 +54,7 @@ data class BackupExport(
 
 /** Versioned, authenticated encryption for portable app configuration backups. */
 object LuxyBackupManager {
-    const val CURRENT_VERSION = 1
+    const val CURRENT_VERSION = 2
     const val FORMAT = "luxynet-backup"
     const val KDF = "PBKDF2WithHmacSHA256"
     const val ITERATIONS = 100_000
@@ -60,7 +63,7 @@ object LuxyBackupManager {
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
-    private const val AAD = "luxynet-backup|v1|PBKDF2WithHmacSHA256|100000"
+    private const val AAD = "$FORMAT|v$CURRENT_VERSION|$KDF|$ITERATIONS"
     private const val MAX_PLAINTEXT_BYTES = ((ImportInput.MAX_BYTES - 1024) * 3 / 4) - TAG_BITS / 8
     private const val MAX_PAYLOAD_SEPARATORS = 400_000
     private val random = SecureRandom()
@@ -86,6 +89,9 @@ object LuxyBackupManager {
             put("manualConfigsEnabledForConnection", settings.manualConfigsEnabledForConnection)
             put("language", settings.language)
             put("theme", ThemeCodec.encode(settings.theme))
+            put("directRoutingMode", settings.directRoutingMode.name)
+            put("bypassLan", settings.bypassLan)
+            put("blockAds", settings.blockAds)
             settings.activeProfileId?.takeIf { it in exportedIds }?.let { put("activeProfileId", it) }
         }
 
@@ -447,6 +453,9 @@ object LuxyBackupManager {
             manualConfigsEnabledForConnection = json.requiredBoolean("manualConfigsEnabledForConnection"),
             language = language,
             theme = theme,
+            directRoutingMode = DirectRoutingMode.valueOf(json.requiredString("directRoutingMode")),
+            bypassLan = json.requiredBoolean("bypassLan"),
+            blockAds = json.requiredBoolean("blockAds"),
             activeProfileId = activeId
         )
     }

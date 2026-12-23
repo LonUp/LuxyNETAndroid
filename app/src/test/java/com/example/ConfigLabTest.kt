@@ -7,20 +7,17 @@ import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
 import com.example.data.model.StabilitySettings
-import com.example.xraycore.XrayConfigCompiler
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
-import org.junit.Assert.fail
 import org.junit.Test
 
 /** Import-to-compiler contracts for the minimal official-core protocol subset. */
 class ConfigLabTest {
     private val settings = StabilitySettings(experimentalModeEnabled = true)
-    private val rules = emptyList<com.example.data.local.RoutingRuleEntity>()
     private val uuid = "11111111-2222-3333-4444-555555555555"
     private val vmessLink = "vmess://" + Base64Compat.encodeToString(JSONObject()
         .put("v", "2").put("add", "vmess.example.com").put("port", "443").put("id", uuid)
@@ -44,7 +41,7 @@ class ConfigLabTest {
     fun everySupportedUriCompilesToItsOfficialOutbound() {
         for ((protocol, link) in samples) {
             val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(link))
-            val compiled = XrayConfigCompiler.compileXrayConfigObject(node, settings, rules, verificationEndpoint = configTestEndpoint)
+            val compiled = compileTestTunnelConfig(node, settings)
             val outbounds = compiled.getJSONArray("outbounds")
             assertEquals(protocol.name.lowercase(), outbounds.getJSONObject(0).getString("protocol"))
             assertEquals(2, compiled.getJSONArray("inbounds").length())
@@ -59,9 +56,9 @@ class ConfigLabTest {
 
         assertEquals(SecurityType.TLS.name, shared.security)
         assertEquals("tls.example.com", shared.sni)
-        val originalOutbound = XrayConfigCompiler.compileXrayConfigObject(imported, settings, rules, verificationEndpoint = configTestEndpoint)
+        val originalOutbound = compileTestTunnelConfig(imported, settings)
             .getJSONArray("outbounds").getJSONObject(0)
-        val sharedOutbound = XrayConfigCompiler.compileXrayConfigObject(shared, settings, rules, verificationEndpoint = configTestEndpoint)
+        val sharedOutbound = compileTestTunnelConfig(shared, settings)
             .getJSONArray("outbounds").getJSONObject(0)
         assertEquals(originalOutbound.toString(), sharedOutbound.toString())
     }
@@ -85,18 +82,6 @@ class ConfigLabTest {
         }]}
         """.trimIndent()
     ).nodes.single()
-
-    @Test
-    fun persistedRoutingStrategiesCannotOverrideBuiltInPolicy() {
-        val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(samples.getValue(ProxyProtocol.VLESS)))
-        val baseline = XrayConfigCompiler.compileXrayConfigObject(node, settings, rules, verificationEndpoint = configTestEndpoint).toString()
-        for (strategy in listOf("IPIfNonMatch", "IPOnDemand", "AsIs", "UseIP", "UseIPv4", "UseIPv6")) {
-            val compiled = XrayConfigCompiler.compileXrayConfigObject(
-                node, settings.copy(domainStrategy = strategy), rules, verificationEndpoint = configTestEndpoint
-            )
-            assertEquals(baseline, compiled.toString())
-        }
-    }
 
     @Test
     fun experimentalAndUnsupportedUrisAreRejectedBeforeNodeCreation() {
@@ -126,9 +111,9 @@ class ConfigLabTest {
         val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(samples.getValue(ProxyProtocol.VLESS)))
         for (protocol in listOf(ProxyProtocol.VLESS, ProxyProtocol.TROJAN)) {
             val failure = runCatching {
-                XrayConfigCompiler.compileXrayConfigObject(
+                compileTestTunnelConfig(
                     node.copy(protocol = protocol.name, security = SecurityType.NONE.name),
-                    settings.copy(allowUnencryptedVless = true), rules, verificationEndpoint = configTestEndpoint
+                    settings.copy(allowUnencryptedVless = true)
                 )
             }.exceptionOrNull()
             assertTrue(failure is IllegalArgumentException)
@@ -148,7 +133,7 @@ class ConfigLabTest {
                     "vless://$uuid@vless.example.com:443?security=none&type=tcp&headerType=none" +
                         "&flow=xtls-rprx-vision&encryption=$encryption"
                 ))
-                val config = XrayConfigCompiler.compileXrayConfigObject(node, StabilitySettings(), rules, verificationEndpoint = configTestEndpoint)
+                val config = compileTestTunnelConfig(node)
                 val outbound = config.getJSONArray("outbounds").getJSONObject(0)
                 assertEquals(encryption, outbound.getJSONObject("settings").getJSONArray("vnext")
                     .getJSONObject(0).getJSONArray("users").getJSONObject(0).getString("encryption"))
@@ -169,7 +154,7 @@ class ConfigLabTest {
             assertNull(ProxyUriParser.parseSingleProxyUri(
                 "vless://$uuid@vless.example.com:443?security=tls&encryption=$encryption"))
             assertTrue(runCatching {
-                XrayConfigCompiler.compileXrayConfigObject(node.copy(encryption = encryption), settings, rules, verificationEndpoint = configTestEndpoint)
+                compileTestTunnelConfig(node.copy(encryption = encryption), settings)
             }.isFailure)
         }
     }
@@ -179,7 +164,7 @@ class ConfigLabTest {
         val visionUdp = requireNotNull(ProxyUriParser.parseSingleProxyUri(
             "vless://$uuid@vless.example.com:443?security=reality&type=tcp&pbk=test-pbk&sni=www.cloudflare.com&flow=xtls-rprx-vision-udp443&packetEncoding=xudp"
         ))
-        val visionConfig = XrayConfigCompiler.compileXrayConfigObject(visionUdp, StabilitySettings(), rules, verificationEndpoint = configTestEndpoint)
+        val visionConfig = compileTestTunnelConfig(visionUdp)
         val visionUser = visionConfig.getJSONArray("outbounds").getJSONObject(0)
             .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
             .getJSONArray("users").getJSONObject(0)
@@ -193,14 +178,14 @@ class ConfigLabTest {
             val xhttpNode = requireNotNull(ProxyUriParser.parseSingleProxyUri(
                 "vless://$uuid@xhttp.example.com:443?security=tls&type=xhttp&path=%2Fxhttp&mode=$mode"
             ))
-            val xhttpConfig = XrayConfigCompiler.compileXrayConfigObject(xhttpNode, StabilitySettings(), rules, verificationEndpoint = configTestEndpoint)
+            val xhttpConfig = compileTestTunnelConfig(xhttpNode)
             assertEquals(
                 mode,
                 xhttpConfig.getJSONArray("outbounds").getJSONObject(0)
                     .getJSONObject("streamSettings").getJSONObject("xhttpSettings").getString("mode")
             )
             val jsonRoundTrip = ProxyUriParser.parseBatchWithReport(xhttpConfig.toString()).nodes.single()
-            val recompiled = XrayConfigCompiler.compileXrayConfigObject(jsonRoundTrip, StabilitySettings(), rules, verificationEndpoint = configTestEndpoint)
+            val recompiled = compileTestTunnelConfig(jsonRoundTrip)
             assertEquals(
                 mode,
                 recompiled.getJSONArray("outbounds").getJSONObject(0)
@@ -216,7 +201,7 @@ class ConfigLabTest {
                 protocol = protocol.name, address = "server.example.com", uuidOrPassword = "secret"
             )
             assertTrue("$protocol must fail before native startup", runCatching {
-                XrayConfigCompiler.compileXrayConfigObject(stored, settings, rules, verificationEndpoint = configTestEndpoint)
+                compileTestTunnelConfig(stored, settings)
             }.isFailure)
         }
     }

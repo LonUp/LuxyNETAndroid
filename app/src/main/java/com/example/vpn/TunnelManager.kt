@@ -237,14 +237,33 @@ class TunnelManager internal constructor(
         startSelectedTargetLocked(expectedRequest)
     }
 
-    private suspend fun startSelectedTargetLocked(expectedRequest: Long): SelectionPlan? {
+    internal suspend fun reconnectWithTrafficRules(expectedRequest: Long): SelectionPlan? = tunnelMutex.withLock {
+        if (_telemetry.value.connectionState != ConnectionState.CONNECTED || !isCurrentRequest(expectedRequest)) {
+            return@withLock null
+        }
+        repository.reconcilePendingRestore()
+        val activePolicy = _telemetry.value.trafficPolicy ?: return@withLock null
+        if (activePolicy.matches(repository.getSettings())) return@withLock null
+        startSelectedTargetLocked(expectedRequest, replaceLiveTunnel = true)
+    }
+
+    private suspend fun startSelectedTargetLocked(
+        expectedRequest: Long,
+        replaceLiveTunnel: Boolean = false
+    ): SelectionPlan? {
         val caller = currentCoroutineContext()
         return repository.withResolvedTarget(null, activeNetworkFingerprint()) { target, plan ->
             synchronized(connectionAdmission) {
-                if (!caller.isActive || !isCurrentRequest(expectedRequest) || isTunnelActiveOrConnecting()) {
+                val canStart = if (replaceLiveTunnel) _telemetry.value.connectionState == ConnectionState.CONNECTED
+                    else !isTunnelActiveOrConnecting()
+                if (!caller.isActive || !isCurrentRequest(expectedRequest) || !canStart) {
                     return@synchronized null
                 }
-                if (plan is SelectionPlan.Candidates && plan.ordered.isNotEmpty()) connectCandidates(plan.ordered, target)
+                if (plan is SelectionPlan.Candidates && plan.ordered.isNotEmpty()) {
+                    val retiring = attempts.get()
+                    if (!connectCandidates(plan.ordered, target)) return@synchronized null
+                    if (replaceLiveTunnel) core.stopCore(retiring)
+                }
                 plan
             }
         }
@@ -392,7 +411,7 @@ class TunnelManager internal constructor(
             }
         )
         return try {
-            val settings = ClientPolicy.settings(repository.getConnectionSettings())
+            val settings = repository.getConnectionSettings()
             if (!isCurrentRequest(request)) return false
             core.startCore(profile, settings, attempt)
             if (!isCurrentRequest(request)) {
@@ -401,7 +420,6 @@ class TunnelManager internal constructor(
             }
             val intent = Intent(context, LuxyVpnService::class.java).apply {
                 action = LuxyVpnService.ACTION_START
-                putExtra(LuxyVpnService.EXTRA_MTU, settings.mtu)
                 putExtra(LuxyVpnService.EXTRA_ATTEMPT_ID, attempt)
             }
             startService(intent, attempt)
@@ -603,15 +621,21 @@ class TunnelManager internal constructor(
         if (isCurrentAttempt(attempt)) core.attachTun(attempt, tunFd)
         else Result.failure(CancellationException("Connection cancelled"))
 
+    internal fun tunSpec(attempt: Long): LuxyVpnCore.TunSpec? =
+        if (isCurrentAttempt(attempt)) core.tunSpec(attempt) else null
+
     internal fun stopCore(throughAttempt: Long) = core.stopCore(throughAttempt)
 
     /** Native startup alone proves nothing about credentials or the remote data path. */
-    internal fun onTunnelEstablished(attempt: Long, readMode: () -> VpnMode? = { null }) {
+    internal fun onTunnelEstablished(
+        attempt: Long,
+        appliedExcludedAppCount: Int = 0,
+        readMode: () -> VpnMode? = { null }
+    ) {
         scope.launch {
             tunnelMutex.withLock {
-                if (!isCurrentAttempt(attempt) || lastHandledFailureAttempt == attempt ||
-                    core.endpoint(attempt) == null
-                ) return@withLock
+                if (lastHandledFailureAttempt == attempt) return@withLock
+                val spec = tunSpec(attempt) ?: return@withLock
                 val tunnel = EstablishedTunnel(attempt, readMode)
                 establishedTunnel = tunnel
                 val nowElapsed = SystemClock.elapsedRealtime()
@@ -620,13 +644,18 @@ class TunnelManager internal constructor(
                 lastTrafficRx = baseline.first.coerceAtLeast(0L)
                 lastTrafficTx = baseline.second.coerceAtLeast(0L)
                 lastTrafficSampleElapsedMs = nowElapsed
-                _telemetry.value = clearVerification(_telemetry.value).copy(
-                    connectedAtElapsedMs = nowElapsed,
-                    connectedSinceMs = System.currentTimeMillis(),
-                    sessionDurationMs = 0L,
-                    rxBytes = 0L,
-                    txBytes = 0L
-                )
+                _telemetry.update { current ->
+                    if (!isCurrentAttempt(attempt)) return@update current
+                    clearVerification(current).copy(
+                        connectedAtElapsedMs = nowElapsed,
+                        connectedSinceMs = System.currentTimeMillis(),
+                        sessionDurationMs = 0L,
+                        rxBytes = 0L,
+                        txBytes = 0L,
+                        trafficPolicy = spec.policy,
+                        appliedExcludedAppCount = appliedExcludedAppCount
+                    )
+                }
                 runVerificationLocked(tunnel, networkMonitor.sample())
             }
         }
@@ -648,15 +677,18 @@ class TunnelManager internal constructor(
         val endpoint = core.endpoint(attempt) ?: return
         val request = attemptOwner?.takeIf { it.attempt == attempt }?.request ?: return
         val mode = runCatching(tunnel.readMode).getOrNull()
-        _telemetry.value = clearVerification(_telemetry.value).copy(
-            verificationState = VerificationState.CHECKING,
-            alwaysOnEnabled = mode?.alwaysOnEnabled,
-            lockdownEnabled = mode?.lockdownEnabled,
-            networkTransport = route.snapshot.transport,
-            networkFingerprint = route.snapshot.fingerprint,
-            rxBytesPerSec = 0L,
-            txBytesPerSec = 0L
-        )
+        _telemetry.update { current ->
+            if (!isCurrentAttempt(attempt)) return@update current
+            clearVerification(current).copy(
+                verificationState = VerificationState.CHECKING,
+                alwaysOnEnabled = mode?.alwaysOnEnabled,
+                lockdownEnabled = mode?.lockdownEnabled,
+                networkTransport = route.snapshot.transport,
+                networkFingerprint = route.snapshot.fingerprint,
+                rxBytesPerSec = 0L,
+                txBytesPerSec = 0L
+            )
+        }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val verification = coroutineContext.job
             val isCurrentVerification = {
@@ -807,6 +839,10 @@ class TunnelManager internal constructor(
                 verificationJob?.cancel()
                 establishedTunnel = null
                 if (intentionalDisconnect) return@withLock
+                _telemetry.update { current ->
+                    if (!isCurrentAttempt(attempt)) current
+                    else current.copy(trafficPolicy = null, appliedExcludedAppCount = 0)
+                }
                 if (!networkAvailable && message != VPN_INTERFACE_FAILURE) {
                     enterWaitingForNetworkLocked()
                     return@withLock
@@ -907,6 +943,8 @@ class TunnelManager internal constructor(
             connectionState = ConnectionState.FAILOVER,
             lastError = null,
             isFailoverInProgress = true,
+            trafficPolicy = null,
+            appliedExcludedAppCount = 0,
             rxBytesPerSec = 0L,
             txBytesPerSec = 0L,
             verificationState = VerificationState.CHECKING,
@@ -1099,12 +1137,21 @@ class TunnelManager internal constructor(
 
     fun setAppForegrounded(foregrounded: Boolean) {
         appForegrounded = foregrounded
-        updateTrafficPolling()
+        updateTrafficPolling(refreshMode = foregrounded)
     }
 
-    private fun updateTrafficPolling() {
+    private fun updateTrafficPolling(refreshMode: Boolean = false) {
         scope.launch {
-            tunnelMutex.withLock { syncTrafficPollingLocked() }
+            tunnelMutex.withLock {
+                if (refreshMode) establishedTunnel?.let { tunnel ->
+                    val mode = runCatching(tunnel.readMode).getOrNull()
+                    _telemetry.update { current ->
+                        if (!isCurrentAttempt(tunnel.attempt)) current
+                        else current.copy(alwaysOnEnabled = mode?.alwaysOnEnabled, lockdownEnabled = mode?.lockdownEnabled)
+                    }
+                }
+                syncTrafficPollingLocked()
+            }
         }
     }
 
@@ -1257,6 +1304,8 @@ class TunnelManager internal constructor(
         lastErrorCategory = ErrorCategory.NONE,
         lastErrorTechnicalDetail = null,
         isFailoverInProgress = false,
+        trafficPolicy = null,
+        appliedExcludedAppCount = 0,
         reconnectAttempt = 0,
         maxReconnectAttempts = 0
     )

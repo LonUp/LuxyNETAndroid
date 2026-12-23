@@ -6,10 +6,13 @@ import android.app.Application
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.BatchParseReport
 import com.example.core.CountryDetector
+import com.example.core.DirectRoutingMode
 import com.example.core.ImportInput
 import com.example.core.LuxyBackupManager
 import com.example.core.SubscriptionFetchResult
@@ -33,6 +36,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -203,11 +207,17 @@ class LibraryOperationRacesTest {
             val prefs = PreferencesFixture()
             val store = SettingsDataStore(prefs)
             val profile = profile("restored")
-            val settings = StabilitySettings(language = "en", selectedCountryCode = "DE", activeProfileId = profile.id)
+            val settings = StabilitySettings(
+                language = "en", selectedCountryCode = "DE", activeProfileId = profile.id,
+                directRoutingMode = DirectRoutingMode.PROXY_ALL, bypassLan = false, blockAds = false
+            )
             val document = backup(profiles = listOf(profile), settings = settings)
             val locales = mutableListOf<String>()
             val repository = LuxyVpnRepository(db, store) { locales += it }
-            repository.updateSettings(ConnectionTarget.Exact("device-local")::applyTo)
+            val localExclusions = setOf("com.example.device.local")
+            repository.updateSettings {
+                ConnectionTarget.Exact("device-local").applyTo(it).copy(excludedAppPackages = localExclusions)
+            }
             prefs.beforeUpdate = { throw IOException("Injected DataStore write failure") }
 
             val result = repository.restoreBackup(document, passphrase, CountryDetector())
@@ -216,6 +226,7 @@ class LibraryOperationRacesTest {
             assertEquals(profile.id, committed.id)
             assertNull(repository.getSettings().selectedCountryCode)
             assertEquals("device-local", repository.getSettings().selectedProfileId)
+            assertEquals(DirectRoutingMode.AUTOMATIC, repository.getSettings().directRoutingMode)
             assertTrue(locales.isEmpty())
 
             prefs.beforeUpdate = {}
@@ -223,6 +234,7 @@ class LibraryOperationRacesTest {
             assertTrue(runCatching { failingLocale.reconcilePendingRestore() }.exceptionOrNull() is RestoreReconciliationException)
             assertEquals("DE", repository.getSettings().selectedCountryCode)
             assertEquals("en", db.pendingRestoreSettingsDao().get()?.language)
+            assertEquals("PROXY_ALL", db.pendingRestoreSettingsDao().get()?.directRoutingMode)
 
             val restarted = LuxyVpnRepository(db, store) { locales += it }
             val restored = restarted.getConnectionSettings()
@@ -231,6 +243,10 @@ class LibraryOperationRacesTest {
             assertNull(restored.selectedProfileId)
             assertEquals("en", restored.language)
             assertEquals(profile.id, restored.activeProfileId)
+            assertEquals(DirectRoutingMode.PROXY_ALL, restored.directRoutingMode)
+            assertFalse(restored.bypassLan)
+            assertFalse(restored.blockAds)
+            assertEquals(localExclusions, restored.excludedAppPackages)
             assertEquals(listOf("en"), locales)
             assertEquals(listOf(committed), db.serverProfileDao().getAll())
             assertNull(db.pendingRestoreSettingsDao().get())
@@ -351,8 +367,18 @@ class LibraryOperationRacesTest {
         }
     }
 
-    private class PreferencesFixture : DataStore<Preferences> {
-        private val values = MutableStateFlow(emptyPreferences())
+    @Test
+    fun unreadableTrafficModeDoesNotFallBackToAutomatic() = runBlocking {
+        val key = stringPreferencesKey("direct_routing_mode")
+        val fixture = PreferencesFixture(mutablePreferencesOf(key to "unsupported"))
+        val store = SettingsDataStore(fixture)
+        assertTrue(runCatching { store.settingsFlow.first() }.exceptionOrNull() is SettingsUnavailableException)
+        assertTrue(runCatching { store.updateSettings { it.copy(blockAds = false) } }.isFailure)
+        assertEquals("unsupported", fixture.data.first()[key])
+    }
+
+    private class PreferencesFixture(initial: Preferences = emptyPreferences()) : DataStore<Preferences> {
+        private val values = MutableStateFlow(initial)
         private val updates = Mutex()
         var beforeUpdate: suspend () -> Unit = {}
         var readError: IOException? = null

@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.core.EffectiveTrafficPolicy
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
@@ -38,7 +39,7 @@ class CoreTunnelConfigTest {
     @Test
     fun configUsesTheFixedBaselineMtuRegardlessOfFormerSettings() {
         val settings = StabilitySettings(mtu = 1360)
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), settings, emptyList(), configTestEndpoint))
+        val json = compileTestTunnelConfig(node(), settings)
         assertTrue("built-in DNS policy must be compiled into the core config", json.has("dns"))
 
         val inbounds = json.getJSONArray("inbounds")
@@ -57,7 +58,7 @@ class CoreTunnelConfigTest {
     fun tunnelAndProbeCompileOnlyTheSuppliedAuthenticatedLoopbackListener() {
         val first = VerificationEndpoint(24111, "first-user", "first-password")
         val second = VerificationEndpoint(24112, "second-user", "second-password")
-        val tunnel = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), first))
+        val tunnel = compileTestTunnelConfig(node(), endpoint = first)
         val probe = JSONObject(XrayConfigCompiler.compileProbeConfig(node(), second))
         val inboundless = JSONObject(XrayConfigCompiler.compileProbeConfig(node()))
         for ((listener, endpoint) in listOf(
@@ -81,10 +82,12 @@ class CoreTunnelConfigTest {
 
     @Test
     fun iranUsesIpv4OnlyAnswersWhileOtherRegionsStayDualStack() {
-        assertEquals("UseIPv4", BuiltInNetworkDefaults.dns("ir").getString("queryStrategy"))
-        assertEquals("UseIP", BuiltInNetworkDefaults.dns("us").getString("queryStrategy"))
-        assertEquals("UseIP", BuiltInNetworkDefaults.dns(null).getString("queryStrategy"))
-        val servers = BuiltInNetworkDefaults.dns("ir").getJSONArray("servers")
+        val settings = StabilitySettings()
+        val iran = BuiltInNetworkDefaults.dns(EffectiveTrafficPolicy.resolve(settings, "ir"))
+        assertEquals("UseIPv4", iran.getString("queryStrategy"))
+        assertEquals("UseIP", BuiltInNetworkDefaults.dns(EffectiveTrafficPolicy.resolve(settings, "us")).getString("queryStrategy"))
+        assertEquals("UseIP", BuiltInNetworkDefaults.dns(EffectiveTrafficPolicy.resolve(settings, null)).getString("queryStrategy"))
+        val servers = iran.getJSONArray("servers")
         val localServer = servers.getJSONObject(0)
         assertEquals("localhost", localServer.getString("address"))
         assertTrue(localServer.getBoolean("finalQuery"))
@@ -101,7 +104,7 @@ class CoreTunnelConfigTest {
 
     @Test
     fun configEnablesOnlyOutboundTrafficStatistics() {
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), configTestEndpoint))
+        val json = compileTestTunnelConfig(node())
         assertTrue(json.has("stats"))
         assertTrue(json.getJSONObject("stats").length() == 0)
         val policy = json.getJSONObject("policy")
@@ -117,7 +120,7 @@ class CoreTunnelConfigTest {
 
     @Test
     fun unmatchedTrafficDefaultsToTheProxyWithoutRedundantRoutingDnsLookups() {
-        val json = JSONObject(XrayConfigCompiler.compileXrayConfig(node(), StabilitySettings(), emptyList(), configTestEndpoint))
+        val json = compileTestTunnelConfig(node())
 
         assertEquals("proxy-out", json.getJSONArray("outbounds").getJSONObject(0).getString("tag"))
         val routing = json.getJSONObject("routing")
@@ -138,7 +141,8 @@ class CoreTunnelConfigTest {
 
     @Test
     fun dnsOutboundForwardsNonAddressQueriesAndRejectsLocalNonIpQueries() {
-        val dnsOut = BuiltInNetworkDefaults.supportingOutbounds().first { it.getString("tag") == "dns-out" }
+        val policy = EffectiveTrafficPolicy.resolve(StabilitySettings(), null)
+        val dnsOut = BuiltInNetworkDefaults.supportingOutbounds(policy).first { it.getString("tag") == "dns-out" }
         val settings = dnsOut.getJSONObject("settings")
         val rules = settings.getJSONArray("rules")
         assertEquals("return", rules.getJSONObject(0).getString("action"))
@@ -154,7 +158,8 @@ class CoreTunnelConfigTest {
 
     @Test
     fun localDnsMatchesSingleLabelsAndSuffixesWithoutFallingBackToPublicResolvers() {
-        val dns = BuiltInNetworkDefaults.dns(null)
+        val policy = EffectiveTrafficPolicy.resolve(StabilitySettings(), null)
+        val dns = BuiltInNetworkDefaults.dns(policy)
         val servers = dns.getJSONArray("servers")
         val local = servers.getJSONObject(0)
         val domains = local.getJSONArray("domains")
@@ -180,14 +185,14 @@ class CoreTunnelConfigTest {
         assertEquals("localhost", local.getString("address"))
         assertTrue(local.getBoolean("skipFallback"))
         assertTrue(local.getBoolean("finalQuery"))
-        val dnsOutbound = BuiltInNetworkDefaults.supportingOutbounds().first { it.getString("tag") == "dns-out" }
+        val dnsOutbound = BuiltInNetworkDefaults.supportingOutbounds(policy).first { it.getString("tag") == "dns-out" }
         val nonAddressDomains = dnsOutbound.getJSONObject("settings").getJSONArray("rules")
             .getJSONObject(2).getJSONArray("domain")
         assertEquals(rules, (0 until nonAddressDomains.length()).map(nonAddressDomains::getString))
 
         assertEquals("https://1.1.1.1/dns-query", servers.getJSONObject(1).getString("address"))
         assertEquals("https://8.8.8.8/dns-query", servers.getJSONObject(2).getString("address"))
-        val firstRoute = BuiltInNetworkDefaults.routing(null).getJSONArray("rules").getJSONObject(0)
+        val firstRoute = BuiltInNetworkDefaults.routing(policy).getJSONArray("rules").getJSONObject(0)
         assertEquals("proxy-out", firstRoute.getString("outboundTag"))
         assertEquals(listOf("connection-check", dns.getString("tag")),
             firstRoute.getJSONArray("inboundTag").let { tags -> (0 until tags.length()).map(tags::getString) })

@@ -8,7 +8,6 @@ import com.example.core.ConfigurationHealthTracker
 import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
 import com.example.core.CountryDetector
-import com.example.core.GeoRulesEngine
 import com.example.core.LuxyBackupManager
 import com.example.core.HealthObservationTime
 import com.example.core.ProfileHealthObservation
@@ -23,7 +22,6 @@ import com.example.data.import.ImportSummary
 import com.example.data.local.DeletedProfileBackupEntity
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.NetworkStrategyEntity
-import com.example.data.local.RoutingRuleEntity
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.StabilityEventEntity
@@ -73,7 +71,6 @@ class LuxyVpnRepository(
     private val restoreSettingsMutex = Mutex()
     val profilesFlow: Flow<List<ServerProfileEntity>> = db.serverProfileDao().observeAll()
     val subscriptionsFlow: Flow<List<SubscriptionEntity>> = db.subscriptionDao().observeAll()
-    val routingRulesFlow: Flow<List<RoutingRuleEntity>> = db.routingRuleDao().observeAll()
     val stabilityEventsFlow: Flow<List<StabilityEventEntity>> = db.stabilityEventDao().observeRecent()
     val networkStrategiesFlow: Flow<List<NetworkStrategyEntity>> = db.networkStrategyDao().observeAll()
     val settingsFlow: Flow<StabilitySettings> = dataStore.settingsFlow
@@ -118,7 +115,6 @@ class LuxyVpnRepository(
     internal suspend fun getProfiles(ids: List<String>): List<ServerProfileEntity> =
         ids.distinct().chunked(SQLITE_CHUNK_SIZE).flatMap { db.serverProfileDao().getByIds(it) }
             .sortedWith(compareByDescending<ServerProfileEntity> { it.isPinned }.thenByDescending { it.createdAt })
-    suspend fun getAllRoutingRules(): List<RoutingRuleEntity> = db.routingRuleDao().getAll()
     suspend fun getAllSubscriptions(): List<SubscriptionEntity> = db.subscriptionDao().getAll()
     suspend fun getSubscription(id: String): SubscriptionEntity? = db.subscriptionDao().getById(id)
     internal suspend fun getSubscriptionAlarmStates(id: String?) = db.subscriptionDao().getAlarmStates(id)
@@ -129,16 +125,6 @@ class LuxyVpnRepository(
     }
     suspend fun updateSettings(transform: (StabilitySettings) -> StabilitySettings) {
         dataStore.updateSettings(transform)
-    }
-
-    suspend fun syncManagedGeoRules(settings: StabilitySettings) {
-        val existing = db.routingRuleDao().getAll()
-        val rebuilt = GeoRulesEngine.buildManagedGeoRules(settings, existing)
-        db.routingRuleDao().deleteManagedGeoRules()
-        val managedOnly = rebuilt.filter { it.managedKey?.startsWith("geo-") == true }
-        if (managedOnly.isNotEmpty()) {
-            db.routingRuleDao().upsertAll(managedOnly)
-        }
     }
 
     suspend fun saveProfile(
@@ -931,18 +917,6 @@ class LuxyVpnRepository(
 
     internal suspend fun findSubscriptionIdByUrl(normalizedUrl: String): String? =
         db.subscriptionDao().getUrls().firstOrNull { normalizeSubscriptionUrl(it.url) == normalizedUrl }?.id
-
-    suspend fun saveRoutingRule(rule: RoutingRuleEntity) {
-        db.routingRuleDao().upsert(rule)
-    }
-
-    suspend fun setRoutingRuleEnabled(id: String, enabled: Boolean) {
-        db.routingRuleDao().setEnabled(id, enabled)
-    }
-
-    suspend fun deleteRoutingRule(id: String) {
-        db.routingRuleDao().deleteById(id)
-    }
 
     suspend fun logEvent(
         level: LogLevel,

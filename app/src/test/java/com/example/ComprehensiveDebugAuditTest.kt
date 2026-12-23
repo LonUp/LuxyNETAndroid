@@ -1,22 +1,15 @@
 package com.example
 
 import com.example.core.EncryptedConfigVault
-import com.example.core.GeoRulesEngine
-import com.example.data.local.RoutingRuleEntity
 import com.example.data.local.ServerProfileEntity
-import com.example.data.model.ChainingMode
 import com.example.data.model.ConnectionState
 import com.example.data.model.ProxyProtocol
-import com.example.data.model.RoutingMode
-import com.example.data.model.RuleAction
-import com.example.data.model.RuleMatchType
 import com.example.data.model.SecurityType
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TransportType
 import com.example.data.import.LinkImporter
 import com.example.data.model.ThemePreset
 import com.example.ui.theme.schemeForPalette
-import com.example.xraycore.XrayConfigCompiler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
@@ -187,10 +180,7 @@ class ComprehensiveDebugAuditTest {
     }
 
     @Test
-    fun stableProtocolsIgnoreFormerRoutingChainingAndExperimentalOptions() {
-        val rules = listOf(RoutingRuleEntity(
-            name = "Old bypass", matchType = "DOMAIN_SUFFIX", pattern = "example.com", action = "DIRECT"
-        ))
+    fun stableProtocolsIgnoreFormerExperimentalOptions() {
         for (protocol in LinkImporter.compilableProtocols) {
             val node = buildNodeForProtocol(protocol).copy(
                 transport = "TCP", echConfigList = "", mldsa65Verify = "",
@@ -200,60 +190,28 @@ class ComprehensiveDebugAuditTest {
                     else -> "none"
                 }
             )
-            val baseline = XrayConfigCompiler.compileXrayConfigObject(
-                node, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
-            ).toString()
-            for (chaining in ChainingMode.entries) {
-                for (routing in RoutingMode.entries) {
-                    val compiled = XrayConfigCompiler.compileXrayConfigObject(
-                        node, StabilitySettings(
-                            experimentalModeEnabled = true, chainingMode = chaining, routingMode = routing,
-                            tlsFragmentEnabled = true, noiseEnabled = true, muxEnabled = true,
-                            finalMaskType = "sudoku", echEnabled = true
-                        ), rules, buildNodeForProtocol(ProxyProtocol.TROJAN), configTestEndpoint
-                    )
-                    val outbounds = compiled.getJSONArray("outbounds")
-                    val outbound = outbounds.getJSONObject(0)
-                    assertEquals("proxy-out", outbound.getString("tag"))
-                    assertFalse(outbound.has("mux"))
-                    val stream = outbound.getJSONObject("streamSettings")
-                    assertFalse(stream.has("sockopt"))
-                    assertFalse(stream.has("finalmask"))
-                    assertEquals(baseline, compiled.toString())
-                }
-            }
-        }
-        assertTrue(runCatching {
-            XrayConfigCompiler.compileXrayConfigObject(
-                null, StabilitySettings(), emptyList(), verificationEndpoint = configTestEndpoint
+            val baseline = compileTestTunnelConfig(node).toString()
+            val compiled = compileTestTunnelConfig(
+                node, StabilitySettings(
+                    experimentalModeEnabled = true, tlsFragmentEnabled = true, noiseEnabled = true, muxEnabled = true,
+                    finalMaskType = "sudoku", echEnabled = true
+                )
             )
-        }.isFailure)
-        val socks = XrayConfigCompiler.compileXrayConfigObject(
-            buildNodeForProtocol(ProxyProtocol.SOCKS), StabilitySettings(), emptyList(),
-            verificationEndpoint = configTestEndpoint
-        ).getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings")
+            val outbounds = compiled.getJSONArray("outbounds")
+            val outbound = outbounds.getJSONObject(0)
+            assertEquals("proxy-out", outbound.getString("tag"))
+            assertFalse(outbound.has("mux"))
+            val stream = outbound.getJSONObject("streamSettings")
+            assertFalse(stream.has("sockopt"))
+            assertFalse(stream.has("finalmask"))
+            assertEquals(baseline, compiled.toString())
+        }
+        assertTrue(runCatching { compileTestTunnelConfig(null) }.isFailure)
+        val socks = compileTestTunnelConfig(buildNodeForProtocol(ProxyProtocol.SOCKS))
+            .getJSONArray("outbounds").getJSONObject(0).getJSONObject("settings")
             .getJSONArray("servers").getJSONObject(0).getJSONArray("users").getJSONObject(0)
         assertEquals("alice_user", socks.getString("user"))
         assertEquals("super_secret_pass", socks.getString("pass"))
-    }
-
-    @Test
-    fun geoRulesBoundaryMatchingPreventsDomainSuffixFalsePositives() {
-        assertFalse(GeoRulesEngine.domainMatchesSuffix("evil-ir.com", ".ir"))
-        assertFalse(GeoRulesEngine.domainMatchesSuffix("evil-ir.com", "ir"))
-        assertFalse(GeoRulesEngine.domainMatchesGeosite("evil-ir.com", "geosite:ir"))
-        assertTrue(GeoRulesEngine.domainMatchesGeosite("bank.shaparak.ir", "geosite:ir"))
-
-        assertFalse(GeoRulesEngine.domainMatchesSuffix("myyoutube.com", "youtube.com"))
-        assertFalse(GeoRulesEngine.domainMatchesGeosite("myyoutube.com", "geosite:youtube"))
-        assertTrue(GeoRulesEngine.domainMatchesGeosite("m.youtube.com", "geosite:youtube"))
-
-        assertTrue(GeoRulesEngine.isPrivateOrLanCidr("10.0.0.0/8"))
-        assertTrue(GeoRulesEngine.isPrivateOrLanCidr("172.20.0.0/16"))
-        assertTrue(GeoRulesEngine.isPrivateOrLanCidr("192.168.1.0/24"))
-        assertFalse(GeoRulesEngine.isPrivateOrLanCidr("172.32.0.1/32"))
-        assertFalse(GeoRulesEngine.isPrivateOrLanCidr("8.8.8.8/32"))
-
     }
 
     @Test
@@ -318,13 +276,7 @@ class ComprehensiveDebugAuditTest {
         assertTrue("expected at least one protocol to be pending a compiler", uncompiled.isNotEmpty())
         for (protocol in uncompiled) {
             val failure = runCatching {
-                XrayConfigCompiler.compileXrayConfigObject(
-                    node = buildNodeForProtocol(protocol),
-                    settings = StabilitySettings(),
-                    rules = emptyList(),
-                    relayNode = null,
-                    verificationEndpoint = configTestEndpoint
-                )
+                compileTestTunnelConfig(buildNodeForProtocol(protocol))
             }.exceptionOrNull()
             assertTrue("$protocol must fail loudly", failure != null)
             assertTrue(
