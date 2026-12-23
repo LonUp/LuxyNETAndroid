@@ -416,7 +416,7 @@ class LuxyVpnViewModel internal constructor(
         }
     }
 
-    /** The caller requests VPN permission first. A second press cancels or disconnects. */
+    /** A deliberate second press cancels selection or disconnects the tunnel. */
     fun toggleConnect() {
         if (_isSelectingFastestServer.value) {
             selectionJob?.cancel()
@@ -430,11 +430,19 @@ class LuxyVpnViewModel internal constructor(
                 return
             }
             ConnectionState.DISCONNECTING -> return
-            else -> Unit
+            ConnectionState.DISCONNECTED, ConnectionState.ERROR -> connectIfIdle()
         }
+    }
+
+    /** Completes a connect request without treating a late callback as a disconnect. */
+    fun connectIfIdle() {
+        val startingSession = telemetry.value
+        if (_isSelectingFastestServer.value ||
+            (startingSession.connectionState != ConnectionState.DISCONNECTED &&
+                startingSession.connectionState != ConnectionState.ERROR)
+        ) return
         if (!operation.tryLock()) return
         _isSelectingFastestServer.value = true
-        val startingSession = telemetry.value
         selectionJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val currentSettings = repository.getSettings()

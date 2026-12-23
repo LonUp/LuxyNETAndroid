@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     private var permissionPending by mutableStateOf(false)
     private var pendingRestoreUri by mutableStateOf<Uri?>(null)
     private companion object {
+        const val KEY_CONNECT_PERMISSION_PENDING = "connectPermissionPending"
         const val KEY_DETAILS_EXPANDED = "detailsExpanded"
     }
 
@@ -58,17 +59,18 @@ class MainActivity : ComponentActivity() {
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        permissionPending = false
-        if (result.resultCode == RESULT_OK) requestNotificationPermissionThenConnect()
-        else viewModel.showNotice(getString(R.string.minimal_permission_denied))
+        if (result.resultCode == RESULT_OK) {
+            requestNotificationPermissionThenConnect()
+        } else {
+            permissionPending = false
+            viewModel.showNotice(getString(R.string.minimal_permission_denied))
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Connect proceeds regardless: without POST_NOTIFICATIONS the service still
-        // runs with startForeground; only its status notification stays silent (API 33+).
-        viewModel.toggleConnect()
+        finishConnectPreflight()
     }
 
     private fun requestNotificationPermissionThenConnect() {
@@ -77,10 +79,16 @@ class MainActivity : ComponentActivity() {
                 this, Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         ) {
-            viewModel.toggleConnect()
+            finishConnectPreflight()
             return
         }
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun finishConnectPreflight() {
+        permissionPending = false
+        // Denying notifications does not prevent the VPN foreground service from running.
+        viewModel.connectIfIdle()
     }
 
     private val importFileLauncher = registerForActivityResult(
@@ -148,7 +156,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (viewModel.eligibleProfiles.value.isEmpty()) {
-            viewModel.toggleConnect()
+            viewModel.connectIfIdle()
             return
         }
         if (!viewModel.hasEligibleServersForSelectedCountry()) {
@@ -156,15 +164,16 @@ class MainActivity : ComponentActivity() {
             return
         }
         val permission = viewModel.prepareVpnIntent()
-        if (permission == null) viewModel.toggleConnect()
-        else {
-            permissionPending = true
+        permissionPending = true
+        if (permission == null) {
+            requestNotificationPermissionThenConnect()
+        } else {
             vpnPermissionLauncher.launch(permission)
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("vpnPermissionPending", permissionPending)
+        outState.putBoolean(KEY_CONNECT_PERMISSION_PENDING, permissionPending)
         outState.putString("pendingRestoreUri", pendingRestoreUri?.toString())
         outState.putBoolean(KEY_DETAILS_EXPANDED, viewModel.detailsExpanded.value)
         super.onSaveInstanceState(outState)
@@ -173,7 +182,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         savedInstanceState?.let { state ->
-            permissionPending = state.getBoolean("vpnPermissionPending")
+            permissionPending = state.getBoolean(KEY_CONNECT_PERMISSION_PENDING)
             pendingRestoreUri = state.getString("pendingRestoreUri")?.let(Uri::parse)
             if (state.containsKey(KEY_DETAILS_EXPANDED)) {
                 viewModel.setDetailsExpanded(state.getBoolean(KEY_DETAILS_EXPANDED))
