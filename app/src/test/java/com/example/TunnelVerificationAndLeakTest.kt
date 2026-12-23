@@ -262,13 +262,14 @@ class TunnelVerificationAndLeakTest {
     }
 
     /** Minimal local SOCKS5 tunnel endpoint that emulates DNS-over-TCP without external networking. */
-    private class FakeSocksDnsProxy(
+    internal class FakeSocksDnsProxy(
         private val failPrimaryDns: Boolean = false,
         private val closeDnsConnection: Boolean = false,
         private val httpPort: Int = 8080,
         private val httpReply: (DataOutputStream, DataInputStream) -> Unit = { output, _ ->
             output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
-        }
+        },
+        private val tunnel: ((Socket) -> Unit)? = null
     ) : Closeable {
         val endpoint = VerificationEndpoint.allocate()
         private val listener = ServerSocket().apply {
@@ -347,6 +348,10 @@ class TunnelVerificationAndLeakTest {
             handledConnections.add(Unit)
 
             if (remotePort == httpPort) {
+                if (tunnel != null) {
+                    tunnel.invoke(socket)
+                    return
+                }
                 val request = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                 while (!request.readLine().isNullOrEmpty()) Unit
                 httpReply(output, input)

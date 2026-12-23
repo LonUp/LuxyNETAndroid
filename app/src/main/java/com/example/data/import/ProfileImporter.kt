@@ -11,6 +11,8 @@ import com.example.core.SubscriptionRefreshSchedule
 import com.example.core.SubscriptionUrlPolicy
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
+import com.example.data.model.LogCategory
+import com.example.data.model.LogLevel
 import com.example.data.repository.LuxyVpnRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +136,7 @@ class ProfileImporter internal constructor(
     ): ImportSummary = repository.refreshSubscription(id, automatic) fetching@{ subscription ->
         if (!canFetch()) {
             repository.recordSubscriptionRefreshFailure(subscription)
+            repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription refresh skipped: no validated network")
             return@fetching ImportSummary(failures = listOf("No validated network for subscription refresh"))
         }
         fetchAndReplace(subscription, groupName, isNew = false, useProviderName = false, automatic = automatic)
@@ -187,6 +190,7 @@ class ProfileImporter internal constructor(
             val invalidCount = fetched.report.failures.size + rejectedCount
             if (!fetched.success || accepted.isEmpty()) {
                 if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
+                repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription returned no usable servers")
                 return fetched.inputFailure?.let { inputFailure(it, invalidCount) }
                     ?: ImportSummary(invalid = invalidCount, failures = listOf("Could not update subscription"))
             }
@@ -220,6 +224,8 @@ class ProfileImporter internal constructor(
                 countryDetector,
                 isNew = isNew
             ) ?: return ImportSummary(failures = listOf("Could not update subscription"))
+            repository.logEvent(LogLevel.INFO, LogCategory.SUBSCRIPTION,
+                if (isNew) "Subscription imported" else "Subscription refreshed")
             return ImportSummary(
                 profiles = persistedCount,
                 duplicates = duplicateCount,
@@ -234,6 +240,7 @@ class ProfileImporter internal constructor(
             return inputFailure(failure.reason)
         } catch (_: Exception) {
             if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
+            repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription update failed")
             return ImportSummary(failures = listOf("Could not update subscription"))
         }
     }

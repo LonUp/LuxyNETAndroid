@@ -14,7 +14,9 @@ import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
+import com.example.core.DiagnosticResult
 import com.example.core.DirectRoutingMode
+import com.example.core.EncryptedConfigVault
 import com.example.core.failureMessage
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
@@ -114,6 +116,26 @@ class LuxyVpnViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val telemetry: StateFlow<TunnelTelemetry> = tunnelManager.telemetry
+    internal val diagnostics by lazy {
+        DiagnosticsSession(viewModelScope) { mode ->
+            val profile = telemetry.value.activeNode
+            val result = app.networkDiagnostics.run(mode)
+            if (result is DiagnosticResult.Measured && result.exit != null) {
+                result.copy(exit = result.exit.copy(
+                    exitIp = result.exit.exitIp?.let { EncryptedConfigVault.sanitizeLogText(it, profile) }
+                ))
+            } else result
+        }
+    }
+    internal val logConsole = repository.appLogs
+    internal suspend fun clearLogConsole(): Boolean = try {
+        repository.clearEvents()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
     internal val networkFingerprint = tunnelManager.networkRoutes
         .map { it.snapshot.fingerprint }
         .distinctUntilChanged()
@@ -655,9 +677,8 @@ class LuxyVpnViewModel internal constructor(
                 return Result.failure(IllegalStateException(TunnelManager.RESTORE_CONNECTED))
             }
             _isImporting.value = true
-            val rawBackup = readBackup()
             val result = tunnelManager.whileDisconnectedForRestore {
-                repository.restoreBackup(rawBackup, passphrase, countryDetector)
+                repository.restoreBackup(readBackup(), passphrase, countryDetector)
             }
             if (result.isSuccess || result.exceptionOrNull() is RestoreReconciliationException) {
                 rescheduleSubscriptionRefreshAlarms()

@@ -153,11 +153,14 @@ internal interface PendingRestoreSettingsDao {
 
 @Dao
 interface StabilityEventDao {
-    @Query("SELECT * FROM stability_events ORDER BY timestamp DESC LIMIT 400")
+    @Query("SELECT * FROM stability_events ORDER BY id DESC LIMIT 300")
     fun observeRecent(): Flow<List<StabilityEventEntity>>
 
     @Insert
     suspend fun insert(event: StabilityEventEntity)
+
+    @Query("DELETE FROM stability_events WHERE id NOT IN (SELECT id FROM stability_events ORDER BY id DESC LIMIT 300)")
+    suspend fun prune()
 
     @Query("DELETE FROM stability_events")
     suspend fun clearAll()

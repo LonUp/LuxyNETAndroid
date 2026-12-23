@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LuxyNet</string>
+    <string name="tile_label">LuxyNet VPN</string>
+    <string name="tile_disconnected">Disconnected</string>
     <string name="vpn_notification_channel">VPN connection</string>
 
     <string name="minimal_connect">Connect</string>
@@ -318,4 +320,43 @@
     <string name="traffic_apps_load_failed">Could not list apps</string>
     <string name="traffic_apps_empty">No matching apps</string>
     <string name="traffic_apps_not_installed">Not installed</string>
+    <string name="home_tools">Tools</string>
+    <string name="diagnostics_title">Network diagnostics</string>
+    <string name="diagnostics_direct">Direct Path</string>
+    <string name="diagnostics_vpn">VPN Tunnel</string>
+    <string name="diagnostics_direct_note">Tests HTTPS on one validated physical network, outside the VPN.</string>
+    <string name="diagnostics_vpn_note">Tests HTTPS, exit location, and a short download through the active verified tunnel.</string>
+    <string name="diagnostics_run_direct">Run direct check</string>
+    <string name="diagnostics_run_vpn">Run VPN check</string>
+    <string name="diagnostics_cancel">Cancel test</string>
+    <string name="diagnostics_cancelled">Test cancelled</string>
+    <string name="diagnostics_no_network">No validated physical network is available.</string>
+    <string name="diagnostics_no_verified_tunnel">Connect to a verified VPN tunnel to run this check.</string>
+    <string name="diagnostics_route_changed">Route changed during test</string>
+    <string name="diagnostics_unreachable">The HTTPS 204 check did not succeed.</string>
+    <string name="diagnostics_latency">HTTPS 204 round trip: %1$s ms</string>
+    <string name="diagnostics_exit_ip">Exit IP: %1$s</string>
+    <string name="diagnostics_exit_country">Verified exit country: %1$s</string>
+    <string name="diagnostics_no_exit_country">Exit country could not be verified.</string>
+    <string name="diagnostics_speed">Download sample: %1$s (%2$s bytes)</string>
+    <string name="diagnostics_no_sample">No download sample was completed.</string>
+    <string name="diagnostics_sample_note">The speed is a sample over the tested VPN route: up to 1 MiB and 8 seconds, including the request time.</string>
+    <string name="logs_title">Log console</string>
+    <string name="logs_session_note">Shows redacted events from this app session.</string>
+    <string name="logs_all">All</string>
+    <string name="logs_tunnel">Tunnel</string>
+    <string name="logs_network">Network</string>
+    <string name="logs_subscription">Subscription</string>
+    <string name="logs_core">Core</string>
+    <string name="logs_diagnostics">Diagnostics</string>
+    <string name="logs_info">Info</string>
+    <string name="logs_warning">Warning</string>
+    <string name="logs_error">Error</string>
+    <string name="logs_recovery">Recovery</string>
+    <string name="logs_empty">No log entries</string>
+    <string name="logs_copy">Copy redacted log</string>
+    <string name="logs_export_header">LuxyNet — redacted log (UTC)</string>
+    <string name="logs_copied">Redacted log copied</string>
+    <string name="logs_clear">Clear</string>
+    <string name="logs_clear_failed">Could not clear the log</string>
 </resources>

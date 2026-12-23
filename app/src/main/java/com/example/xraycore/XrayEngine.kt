@@ -188,12 +188,12 @@ object XrayEngine {
         val lastError = AtomicReference<String?>(null)
 
         override fun startup(): Long {
-            Log.i(TAG, "core callback: startup")
+            emit("core callback: startup")
             return 0
         }
 
         override fun shutdown(): Long {
-            Log.i(TAG, "core callback: shutdown")
+            emit("core callback: shutdown")
             onStopped()
             return 0
         }
@@ -203,7 +203,7 @@ object XrayEngine {
                 val line = "[$code] ${SensitiveDataRedactor.redact(message).take(MAX_CORE_ERROR_LENGTH)}"
                 lastError.set(line)
                 // Native messages can contain arbitrary endpoints, paths and credentials.
-                Log.w(TAG, "core callback: error")
+                emit("core callback: error")
             }
             return 0
         }

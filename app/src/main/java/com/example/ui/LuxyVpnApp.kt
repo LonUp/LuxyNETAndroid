@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -89,6 +90,8 @@ import com.example.core.ConnectionTarget
 import com.example.core.ConnectionTargetResolver
 import com.example.core.CountryOption
 import com.example.core.ServerCountryResolver
+import com.example.core.hasVerifiedDiagnosticTunnel
+import com.example.vpn.LuxyVpnTileService
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ConnectionSourceSummary
 import com.example.data.model.ConnectionState
@@ -139,6 +142,7 @@ fun LuxyVpnApp(
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
     var showTrafficRules by rememberSaveable { mutableStateOf(false) }
     var showAppExclusions by rememberSaveable { mutableStateOf(false) }
+    var tool by rememberSaveable { mutableStateOf<HomeTool?>(null) }
     val canManageSubscriptions = (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) &&
         !selecting && !permissionPending
     BackHandler(enabled = showSubscriptions) { showSubscriptions = false }
@@ -300,13 +304,16 @@ fun LuxyVpnApp(
             availableCountries.firstOrNull { it.code == code } ?: ServerCountryResolver.optionForCode(code, locale)
         }
     }
+    val serverCount = when {
+        exactTarget != null -> if (exactTarget.unavailable == null) 1 else 0
+        selectedCountryCode != null -> matchingCountsByCountry[selectedCountryCode] ?: 0
+        else -> eligibleProfiles.size
+    }
+    val context = LocalContext.current
+    LaunchedEffect(serverCount > 0, language) { LuxyVpnTileService.requestRefresh(context) }
     MinimalHome(
         state = state,
-        serverCount = when {
-            exactTarget != null -> if (exactTarget.unavailable == null) 1 else 0
-            selectedCountryCode != null -> matchingCountsByCountry[selectedCountryCode] ?: 0
-            else -> eligibleProfiles.size
-        },
+        serverCount = serverCount,
         importing = importing,
         selecting = selecting,
         permissionPending = permissionPending,
@@ -314,6 +321,7 @@ fun LuxyVpnApp(
         onConnect = onRequestConnect,
         onSubscriptions = { showSubscriptions = true },
         onTrafficRules = { showTrafficRules = true },
+        onTool = { tool = it },
         selectedCountry = selectedCountry,
         availableCountries = availableCountries,
         countryCounts = matchingCountsByCountry,
@@ -349,6 +357,17 @@ fun LuxyVpnApp(
             onDismiss = { showTrafficRules = false }
         )
     }
+    when (tool) {
+        HomeTool.MENU -> HomeToolsMenu(onSelect = { tool = it }, onDismiss = { tool = null })
+        HomeTool.DIAGNOSTICS -> DiagnosticsSheet(
+            viewModel.diagnostics, homeTelemetry.hasVerifiedDiagnosticTunnel
+        ) { tool = null }
+        HomeTool.LOGS -> {
+            val entries by viewModel.logConsole.entries.collectAsStateWithLifecycle()
+            LogConsoleSheet(entries, viewModel.logConsole::formatForExport, viewModel::clearLogConsole) { tool = null }
+        }
+        null -> Unit
+    }
 }
 
 /** One task per action: connect or manage subscriptions. No technical clutter. */
@@ -363,6 +382,7 @@ internal fun MinimalHome(
     onConnect: () -> Unit,
     onSubscriptions: (() -> Unit)? = null,
     onTrafficRules: (() -> Unit)? = null,
+    onTool: ((HomeTool) -> Unit)? = null,
     selectedCountry: CountryOption? = null,
     availableCountries: List<CountryOption> = emptyList(),
     selectedCountryAvailable: Boolean = true,
@@ -693,14 +713,22 @@ internal fun MinimalHome(
                         expanded = detailsExpanded,
                         onToggleExpanded = onToggleDetailsExpanded,
                         language = language,
-                        locale = locale
+                        locale = locale,
+                        onTool = onTool
                     )
                 }
                 Spacer(Modifier.weight(1f))
 
-                if (onTrafficRules != null) {
-                    TextButton(onClick = onTrafficRules, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text(stringResource(R.string.traffic_rules_title))
+                FlowRow(horizontalArrangement = Arrangement.Center) {
+                    if (onTrafficRules != null) {
+                        TextButton(onClick = onTrafficRules, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.traffic_rules_title))
+                        }
+                    }
+                    if (onTool != null) {
+                        TextButton(onClick = { onTool(HomeTool.MENU) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.home_tools))
+                        }
                     }
                 }
                 if (totalStoredCount == 0 && serverCount == 0) {
@@ -808,26 +836,22 @@ private fun HomeConnectionDetailsCard(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     language: String,
-    locale: Locale
+    locale: Locale,
+    onTool: ((HomeTool) -> Unit)?
 ) {
-    if (expanded && telemetryFlow != null) {
+    val snapshot = if (expanded && telemetryFlow != null) {
         val live by telemetryFlow.collectAsStateWithLifecycle()
-        ConnectionDetailsCard(
-            telemetry = live,
-            expanded = true,
-            onToggleExpanded = onToggleExpanded,
-            language = language,
-            locale = locale
-        )
-    } else {
-        ConnectionDetailsCard(
-            telemetry = telemetry,
-            expanded = expanded,
-            onToggleExpanded = onToggleExpanded,
-            language = language,
-            locale = locale
-        )
-    }
+        live
+    } else telemetry
+    ConnectionDetailsCard(
+        telemetry = snapshot,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        language = language,
+        locale = locale,
+        onDiagnostics = onTool?.let { { it(HomeTool.DIAGNOSTICS) } },
+        onLogs = onTool?.let { { it(HomeTool.LOGS) } }
+    )
 }
 
 @Composable

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LuxyNet</string>
+    <string name="tile_label">وی‌پی‌ان لاکسی‌نت</string>
+    <string name="tile_disconnected">قطع اتصال</string>
     <string name="vpn_notification_channel">اتصال VPN</string>
 
     <string name="minimal_connect">اتصال</string>
@@ -318,4 +320,43 @@
     <string name="traffic_apps_load_failed">فهرست برنامه‌ها بارگیری نشد</string>
     <string name="traffic_apps_empty">برنامه‌ای پیدا نشد</string>
     <string name="traffic_apps_not_installed">نصب نشده</string>
+    <string name="home_tools">ابزارها</string>
+    <string name="diagnostics_title">عیب‌یابی شبکه</string>
+    <string name="diagnostics_direct">مسیر مستقیم</string>
+    <string name="diagnostics_vpn">تونل وی‌پی‌ان</string>
+    <string name="diagnostics_direct_note">دسترسی امن را روی یک شبکهٔ فیزیکی تأییدشده، خارج از وی‌پی‌ان بررسی می‌کند.</string>
+    <string name="diagnostics_vpn_note">دسترسی امن، موقعیت خروجی و یک دانلود کوتاه را از طریق تونل فعال و تأییدشده بررسی می‌کند.</string>
+    <string name="diagnostics_run_direct">آزمایش مسیر مستقیم</string>
+    <string name="diagnostics_run_vpn">آزمایش تونل وی‌پی‌ان</string>
+    <string name="diagnostics_cancel">لغو آزمایش</string>
+    <string name="diagnostics_cancelled">آزمایش لغو شد</string>
+    <string name="diagnostics_no_network">شبکهٔ فیزیکی تأییدشده‌ای در دسترس نیست.</string>
+    <string name="diagnostics_no_verified_tunnel">برای این آزمایش به یک تونل تأییدشدهٔ وی‌پی‌ان متصل شوید.</string>
+    <string name="diagnostics_route_changed">مسیر در حین آزمایش تغییر کرد</string>
+    <string name="diagnostics_unreachable">بررسی دسترسی امن با پاسخ ۲۰۴ موفق نشد.</string>
+    <string name="diagnostics_latency">زمان رفت‌وبرگشت درخواست امن: %1$s میلی‌ثانیه</string>
+    <string name="diagnostics_exit_ip">آی‌پی خروجی: %1$s</string>
+    <string name="diagnostics_exit_country">کشور تأییدشدهٔ خروجی: %1$s</string>
+    <string name="diagnostics_no_exit_country">کشور خروجی تأیید نشد.</string>
+    <string name="diagnostics_speed">نمونهٔ دانلود: %1$s (%2$s بایت)</string>
+    <string name="diagnostics_no_sample">نمونهٔ دانلود کامل نشد.</string>
+    <string name="diagnostics_sample_note">سرعت، نمونه‌ای از مسیر وی‌پی‌ان است: تا ۱ مِبی‌بایت و حداکثر ۸ ثانیه، با احتساب زمان درخواست.</string>
+    <string name="logs_title">گزارش رویدادها</string>
+    <string name="logs_session_note">رویدادهای این نوبت اجرای برنامه را بدون اطلاعات حساس نشان می‌دهد.</string>
+    <string name="logs_all">همه</string>
+    <string name="logs_tunnel">تونل</string>
+    <string name="logs_network">شبکه</string>
+    <string name="logs_subscription">اشتراک</string>
+    <string name="logs_core">هسته</string>
+    <string name="logs_diagnostics">عیب‌یابی</string>
+    <string name="logs_info">اطلاع</string>
+    <string name="logs_warning">هشدار</string>
+    <string name="logs_error">خطا</string>
+    <string name="logs_recovery">بازیابی</string>
+    <string name="logs_empty">رویدادی برای نمایش نیست</string>
+    <string name="logs_copy">کپی گزارش بدون اطلاعات حساس</string>
+    <string name="logs_export_header">لاکسی‌نت — گزارش بدون اطلاعات حساس (زمان هماهنگ جهانی)</string>
+    <string name="logs_copied">گزارش بدون اطلاعات حساس کپی شد</string>
+    <string name="logs_clear">پاک کردن</string>
+    <string name="logs_clear_failed">گزارش پاک نشد</string>
 </resources>

@@ -21,6 +21,7 @@ import com.example.core.VpnPosture
 import com.example.core.TunnelLeakChecker
 import com.example.core.VpnPostureInspector
 import com.example.data.local.LuxyVpnDatabase
+import com.example.data.local.PendingRestoreSettings
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.model.ConnectionState
@@ -56,6 +57,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
@@ -69,6 +71,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.Robolectric
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 
@@ -349,6 +352,95 @@ class TunnelReliabilityAndReconnectTest {
         assertTrue(tm.disconnectAndAwait())
         assertNull(tm.telemetry.value.trafficPolicy)
         assertEquals(0, tm.telemetry.value.appliedExcludedAppCount)
+    }
+
+    @Test
+    fun tileAdmissionRequiresConsentAndUsesTheCurrentExactCountryOrAutomaticPlan() = runBlocking {
+        val automatic = profile("tile-automatic", country = "US").copy(isPinned = true)
+        val country = profile("tile-country", country = "DE")
+        val exact = profile("tile-exact", country = "FI")
+        saveProfiles(automatic, country, exact)
+        val tm = createManager()
+        val initialRequest = tm.currentRequestId()
+        ShadowVpnService.setPrepareResult(Intent("test.vpn.CONSENT"))
+        assertFalse(tm.connectFromQuickSettings())
+        assertEquals(initialRequest, tm.currentRequestId())
+        ShadowVpnService.setPrepareResult(null)
+
+        repository.updateSettings(ConnectionTarget.Exact("missing")::applyTo)
+        assertFalse(tm.connectFromQuickSettings())
+        repository.updateSettings(ConnectionTarget.Country("BR")::applyTo)
+        assertFalse(tm.connectFromQuickSettings())
+        repository.updateSettings { ConnectionTarget.Automatic.applyTo(it).copy(manualConfigsEnabledForConnection = false) }
+        assertFalse(tm.connectFromQuickSettings())
+        assertTrue(serviceStarts.tryReceive().isFailure)
+
+        val targets = listOf(
+            ConnectionTarget.Exact(exact.id) to exact,
+            ConnectionTarget.Country("DE") to country,
+            ConnectionTarget.Automatic to automatic
+        )
+        for ((target, selected) in targets) {
+            repository.updateSettings { target.applyTo(it).copy(manualConfigsEnabledForConnection = true) }
+            assertTrue(tm.connectFromQuickSettings())
+            awaitServiceStart(tm)
+            assertEquals(ConnectionState.CONNECTING, tm.telemetry.value.connectionState)
+            assertEquals(selected.id, tm.telemetry.value.activeNode?.id)
+            assertFalse(tm.connectFromQuickSettings())
+            assertTrue(tm.disconnectAndAwait("test cleanup"))
+        }
+    }
+
+    @Test
+    fun tileAdmissionRefusesAnActiveRestoreAndAnUnreconciledRestoreJournal() = runBlocking {
+        saveProfiles(profile("tile-profile"))
+        ShadowVpnService.setPrepareResult(null)
+        val tm = createManager()
+        val restoreEntered = CompletableDeferred<Unit>()
+        val restoreMayFinish = CompletableDeferred<Unit>()
+        val restore = async {
+            tm.whileDisconnectedForRestore {
+                restoreEntered.complete(Unit)
+                restoreMayFinish.await()
+                Result.success(Unit)
+            }
+        }
+        try {
+            withTimeout(5_000) {
+                restoreEntered.await()
+                assertFalse(tm.connectFromQuickSettings())
+                assertTrue(restore.isActive)
+                assertEquals(ConnectionState.DISCONNECTED, tm.telemetry.value.connectionState)
+                assertTrue(serviceStarts.tryReceive().isFailure)
+            }
+        } finally {
+            restoreMayFinish.complete(Unit)
+        }
+        assertTrue(restore.await().isSuccess)
+
+        val journal = PendingRestoreSettings(null, true, "en", "{}", null, "AUTOMATIC", true, true)
+        database.pendingRestoreSettingsDao().save(journal)
+        assertFalse(tm.connectFromQuickSettings())
+        assertEquals(journal, database.pendingRestoreSettingsDao().get())
+        assertTrue(serviceStarts.tryReceive().isFailure)
+    }
+
+    @Test
+    fun diagnosticAdmissionIsStricterThanSubscriptionAndInvalidatesOnPhysicalGenerationChange() = runBlocking {
+        val selected = profile("diagnostic-profile")
+        saveProfiles(selected)
+        val tm = createManager(networkSnapshotProvider = { NetworkSnapshot(true, "Wi-Fi", "wifi:test", 50L) })
+        assertNull(tm.verifiedDiagnosticRoute())
+        val attempt = connectAndVerify(tm, listOf(selected))
+        val route = checkNotNull(tm.verifiedDiagnosticRoute())
+        assertEquals(attempt, route.attemptId)
+        assertSame(tm.subscriptionEndpoint(), route.endpoint)
+        assertTrue(route.isCurrent())
+
+        tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Wi-Fi", "wifi:test", 51L))
+        assertFalse(route.isCurrent())
+        assertNull(tm.verifiedDiagnosticRoute())
+        assertEquals(attempt, tm.currentAttemptId())
     }
 
     @Test
@@ -831,18 +923,22 @@ class TunnelReliabilityAndReconnectTest {
         assertEquals("verified: VPN DNS", true, verified.vpnDnsOnly)
         assertEquals("verified: Always-on", true, verified.alwaysOnEnabled)
         assertEquals("verified: Lockdown", true, verified.lockdownEnabled)
+        assertEquals(attempt, tm.verifiedDiagnosticRoute()?.attemptId)
 
         enqueueCheck()
         enqueueExit()
         tm.retryVerification()
         withTimeout(5_000) { dnsEntered.receive() }
         assertEquals("retry before DNS completes", VerificationState.CHECKING, tm.telemetry.value.verificationState)
+        assertNull("checking: diagnostics cannot start", tm.verifiedDiagnosticRoute())
         dnsAnswers.send(false)
         val partial = awaitVerification("retry with failed DNS", VerificationState.PARTIAL, ConnectionState.CONNECTED)
         assertTrue("partial: reachable", partial.socksReachable)
         assertTrue("partial: exit country", partial.exitVerified)
         assertFalse("partial: SOCKS DNS", partial.proxiedDnsResolved)
         assertEquals("partial: IPv4 and IPv6 routes", true, partial.dualStackRoutesPresent)
+        assertNotNull("partial: subscription refresh may still use the reachable endpoint", tm.subscriptionEndpoint())
+        assertNull("partial: diagnostics cannot start", tm.verifiedDiagnosticRoute())
 
         tm.disconnectAndAwait("switch test profile")
         enqueueCheck(code = 500)
@@ -871,6 +967,7 @@ class TunnelReliabilityAndReconnectTest {
         val saved = repository.getAllProfiles().first { it.id == node.id }
         assertEquals(ConnectionState.CONNECTED, telemetry.connectionState)
         assertEquals(VerificationState.INCONCLUSIVE, telemetry.verificationState)
+        assertNull(tm.verifiedDiagnosticRoute())
         assertTrue(telemetry.socksReachable)
         assertFalse(telemetry.exitVerified)
         assertEquals(node.consecutiveFailures, saved.consecutiveFailures)

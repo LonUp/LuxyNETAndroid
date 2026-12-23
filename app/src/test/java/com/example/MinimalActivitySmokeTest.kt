@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.os.Bundle
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
@@ -24,7 +25,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.lifecycle.ViewModelProvider
 import com.example.core.LuxyBackupManager
+import com.example.ui.DiagnosticsUiState
+import com.example.ui.LuxyVpnViewModel
 import java.io.ByteArrayOutputStream
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -110,5 +114,18 @@ class MinimalActivitySmokeTest {
         }
         compose.waitUntil(15_000) { output.size() > 0 }
         assertTrue(LuxyBackupManager.importEncryptedBackup(output.toString("UTF-8"), passphrase).isSuccess)
+    }
+
+    @Test fun homeToolsOpensTheRealDiagnosticsSessionWithoutStartingARequest() {
+        fun text(id: Int) = compose.activity.getString(id)
+        compose.onNodeWithText(text(R.string.home_tools)).performClick()
+        compose.onNodeWithText(text(R.string.diagnostics_title)).performClick()
+        compose.onNodeWithText(text(R.string.diagnostics_no_verified_tunnel)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.diagnostics_run_direct)).assertIsEnabled()
+        compose.onNodeWithText(text(R.string.diagnostics_run_vpn)).assertIsNotEnabled()
+        compose.runOnIdle {
+            val viewModel = ViewModelProvider(compose.activity)[LuxyVpnViewModel::class.java]
+            assertEquals(DiagnosticsUiState(), viewModel.diagnostics.state.value)
+        }
     }
 }

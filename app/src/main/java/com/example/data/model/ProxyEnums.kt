@@ -119,7 +119,7 @@ enum class ConnectionState(val label: String) {
 
 enum class LogLevel { INFO, WARN, RECOVERY, ERROR }
 
-enum class LogCategory { TUNNEL, XRAY_CORE, ANTI_DPI, HANDOFF, FAILOVER, PROBE, DNS }
+enum class LogCategory { TUNNEL, NETWORK, SUBSCRIPTION, CORE, DIAGNOSTICS }
 
 enum class AntiCensorshipPreset(val label: String, val description: String) {
     BALANCED_STEALTH(

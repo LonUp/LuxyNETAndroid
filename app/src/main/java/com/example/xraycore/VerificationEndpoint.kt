@@ -119,11 +119,13 @@ internal class VerificationTransport private constructor(
     private val sockets: VerificationSocketFactory?,
     private val base: OkHttpClient
 ) : Closeable {
-    constructor(endpoint: VerificationEndpoint) : this(VerificationSocketFactory(endpoint))
+    constructor(endpoint: VerificationEndpoint) : this(endpoint, OkHttpClient.Builder())
+    constructor(endpoint: VerificationEndpoint, builder: OkHttpClient.Builder) :
+        this(VerificationSocketFactory(endpoint), builder)
 
-    private constructor(factory: VerificationSocketFactory) : this(
+    private constructor(factory: VerificationSocketFactory, builder: OkHttpClient.Builder) : this(
         factory,
-        OkHttpClient.Builder()
+        builder
             .proxy(Proxy.NO_PROXY)
             .socketFactory(factory)
             .dns(SocksProxiedDns(factory))

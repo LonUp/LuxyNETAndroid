@@ -9,32 +9,24 @@ object SensitiveDataRedactor {
     private val uuidPattern = Regex(
         "(?i)\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"
     )
-    private val bearerPattern = Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/-]+=*")
-    private val basicAuthPattern = Regex("(?i)\\bBasic\\s+[A-Za-z0-9+/]+=*")
+    private val bearerPattern = Regex("(?i)\\bBearer\\s+([A-Za-z0-9._~+/-]+=*)")
+    private val basicAuthPattern = Regex("(?i)\\bBasic\\s+([A-Za-z0-9+/]+=*)")
     private val keyValueSecretPattern = Regex(
-        """(?i)(["']?(?:uuid|password|passwd|pass|user|username|user[_-]?id|client[_-]?id|auth|token|access[_-]?token|refresh[_-]?token|subscription[_-]?(?:token|url)|private[_-]?key(?:[_-]?base64)?|secret[_-]?key|public[_-]?key|short[_-]?id|secret|credential|authorization)["']?\s*[:=]\s*)(["']?)([^"'&,\s}\]]+)(["']?)"""
+        """(?i)["']?(?:uuid|password|passwd|pass|user|username|user[_-]?id|client[_-]?id|auth|token|access[_-]?token|refresh[_-]?token|subscription[_-]?(?:token|url)|private[ _-]?key(?:[_-]?base64)?|secret[_-]?key|public[_-]?key|short[_-]?id|secret|credential|authorization)["']?\s*[:=]\s*("(?:\\.|[^"\\]++)*+(?:"|$)|'(?:\\.|[^'\\]++)*+(?:'|$)|[^"'&,\s}\]]+)"""
     )
-    private val uriPattern = Regex("""(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#]+)([/?#][^\s]*)?""")
+    private val uriPattern = Regex("""(?i)\b[a-z][a-z0-9+.-]*://([^\s/?#]+(?:[/?#][^\s]*)?)""")
     private val bareSubscriptionPathPattern = Regex(
         "(?i)(/(?:sub|subscription|subscribe|token)(?:/|=)[^\\s?#&]*)"
     )
+    private val secretValuePatterns = listOf(bearerPattern, basicAuthPattern, keyValueSecretPattern, uriPattern, bareSubscriptionPathPattern)
 
     fun redact(
         text: String,
         activeProfile: ServerProfileEntity? = null,
-        extraSecrets: Collection<String> = emptyList()
+        extraSecrets: Collection<String> = emptyList(),
+        redactProfileName: Boolean = false
     ): String {
         if (text.isEmpty()) return text
-        var result = text
-            .replace(bearerPattern, "Bearer $REDACTED")
-            .replace(basicAuthPattern, "Basic $REDACTED")
-            .replace(uuidPattern, REDACTED)
-            .replace(keyValueSecretPattern) { match ->
-                "${match.groupValues[1]}${match.groupValues[2]}$REDACTED${match.groupValues[4]}"
-            }
-            .replace(uriPattern) { match -> redactUri(match.groupValues[1], match.groupValues[3]) }
-            .replace(bareSubscriptionPathPattern, REDACTED)
-
         val profileSecrets = activeProfile?.let { profile ->
             listOf(
                 profile.uuidOrPassword,
@@ -48,27 +40,52 @@ object SensitiveDataRedactor {
                 profile.rawUri,
                 profile.echConfigList,
                 profile.mldsa65Verify,
-                profile.finalMask
+                profile.finalMask,
+                if (profile.isLocked && profile.address.isNotBlank()) "${profile.address}:${profile.port}" else ""
             )
         }.orEmpty()
-        (profileSecrets + extraSecrets)
-            .asSequence()
-            .map { it.trim() }
-            .filter { it.length >= 3 }
-            .distinct()
-            .sortedByDescending(String::length)
-            .forEach { secret -> result = result.replace(secret, REDACTED, ignoreCase = true) }
+        // Match against the original text so a URL/UUID inside a profile name cannot hide the
+        // name from redaction, and a profile name matching a credential label cannot mask it.
+        val ranges = buildList {
+            for (pattern in secretValuePatterns) {
+                pattern.findAll(text).forEach { add(checkNotNull(it.groups[1]).range) }
+            }
+            uuidPattern.findAll(text).forEach { add(it.range) }
+            if (redactProfileName && activeProfile != null) {
+                val shortPassword = activeProfile.uuidOrPassword.trim()
+                if (shortPassword.length in 1..2) {
+                    val token = Regex("""(?<![\p{L}\p{N}])${Regex.escape(shortPassword)}(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+                    token.findAll(text).forEach { add(it.range) }
+                }
+            }
+            val name = activeProfile?.name.orEmpty().trim().takeIf { redactProfileName && it.isNotEmpty() }
+            val literals = (profileSecrets + extraSecrets).map(String::trim).filter { it.length >= 3 }
+            for (secret in (literals + listOfNotNull(name, REDACTED)).distinct()) {
+                var match = text.indexOf(secret, ignoreCase = true)
+                while (match >= 0) {
+                    add(match until match + secret.length)
+                    match = text.indexOf(secret, startIndex = match + 1, ignoreCase = true)
+                }
+            }
+        }.sortedBy { it.first }
+        if (ranges.isEmpty()) return text
 
-        return if (activeProfile != null) {
-            EncryptedConfigVault.sanitizeLogText(result, activeProfile)
-        } else {
-            result
+        return buildString {
+            var copied = 0
+            var start = ranges.first().first
+            var end = start
+            for (range in ranges) {
+                if (range.first > end) {
+                    append(text, copied, start)
+                    append(REDACTED)
+                    copied = end
+                    start = range.first
+                }
+                end = maxOf(end, range.last + 1)
+            }
+            append(text, copied, start)
+            append(REDACTED)
+            append(text, end, text.length)
         }
-    }
-
-    private fun redactUri(scheme: String, suffix: String): String = buildString {
-        append(scheme)
-        append(REDACTED)
-        if (suffix.isNotEmpty()) append("/$REDACTED")
     }
 }

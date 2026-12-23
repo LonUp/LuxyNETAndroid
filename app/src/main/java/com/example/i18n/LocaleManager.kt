@@ -45,9 +45,9 @@ object LocaleManager {
         runCatching { Resources.getSystem().configuration.locales[0] }.getOrNull() ?: Locale.ROOT
 
     /** Wraps the base context with the stored locale and its layout direction. */
-    fun wrap(base: Context): Context {
+    fun wrap(base: Context, updateDefault: Boolean = true): Context {
         val locale = Locale.forLanguageTag(currentTag(base))
-        Locale.setDefault(locale)
+        if (updateDefault) Locale.setDefault(locale)
         val configuration = Configuration(base.resources.configuration)
         configuration.setLocale(locale)
         configuration.setLayoutDirections(locale)

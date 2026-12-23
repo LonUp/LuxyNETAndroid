@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import androidx.room.withTransaction
+import com.example.core.AppLogBuffer
 import com.example.core.AutomaticServerSelector.SelectionPlan
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
@@ -39,6 +40,7 @@ import com.example.data.model.SmartCleanupItem
 import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TrashEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -69,6 +71,9 @@ class LuxyVpnRepository(
     private val applyRestoredLocale: suspend (String) -> Unit = {}
 ) {
     private val restoreSettingsMutex = Mutex()
+    private val logMutex = Mutex()
+    @Volatile private var logProfile: () -> ServerProfileEntity? = { null }
+    internal val appLogs = AppLogBuffer { logProfile() }
     val profilesFlow: Flow<List<ServerProfileEntity>> = db.serverProfileDao().observeAll()
     val subscriptionsFlow: Flow<List<SubscriptionEntity>> = db.subscriptionDao().observeAll()
     val stabilityEventsFlow: Flow<List<StabilityEventEntity>> = db.stabilityEventDao().observeRecent()
@@ -102,6 +107,17 @@ class LuxyVpnRepository(
         BackupRepositoryHelper.reconcilePendingSettings(db, dataStore, applyRestoredLocale)
     }
 
+    /** A tile tap must hand off to Home if restore or settings reconciliation is pending. */
+    internal suspend fun <T> withoutPendingRestore(block: suspend () -> T): T? {
+        if (!restoreSettingsMutex.tryLock()) return null
+        try {
+            if (db.pendingRestoreSettingsDao().get() != null) return null
+            return block()
+        } finally {
+            restoreSettingsMutex.unlock()
+        }
+    }
+
     internal suspend fun restoreBackup(
         rawBackup: String,
         passphrase: String,
@@ -122,6 +138,7 @@ class LuxyVpnRepository(
     /** Opens the current Room schema for app/Always-on startup and applies Trash retention. */
     suspend fun ensureMigrated() {
         purgeExpiredTrash()
+        db.stabilityEventDao().prune()
     }
     suspend fun updateSettings(transform: (StabilitySettings) -> StabilitySettings) {
         dataStore.updateSettings(transform)
@@ -918,24 +935,38 @@ class LuxyVpnRepository(
     internal suspend fun findSubscriptionIdByUrl(normalizedUrl: String): String? =
         db.subscriptionDao().getUrls().firstOrNull { normalizeSubscriptionUrl(it.url) == normalizedUrl }?.id
 
-    suspend fun logEvent(
+    internal fun useActiveLogProfile(profile: () -> ServerProfileEntity?) {
+        logProfile = profile
+    }
+
+    internal suspend fun logEvent(
         level: LogLevel,
         category: LogCategory,
         message: String,
         latencyMs: Int? = null
-    ) {
-        db.stabilityEventDao().insert(
-            StabilityEventEntity(
-                level = level.name,
-                category = category.name,
-                message = message,
-                latencyMs = latencyMs
-            )
-        )
+    ) = logMutex.withLock {
+        val entry = appLogs.record(level, category, message)
+        try {
+            db.withTransaction {
+                val dao = db.stabilityEventDao()
+                dao.insert(StabilityEventEntity(
+                    timestamp = entry.timestampMs, level = entry.level.name, category = entry.category.name,
+                    message = entry.message, latencyMs = latencyMs
+                ))
+                dao.prune()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The console remains usable even if disk logging fails.
+        }
     }
 
-    suspend fun clearEvents() {
-        db.stabilityEventDao().clearAll()
+    internal suspend fun clearEvents() = logMutex.withLock {
+        withContext(NonCancellable) {
+            db.stabilityEventDao().clearAll()
+            appLogs.clear()
+        }
     }
 
     suspend fun getStrategy(fingerprint: String): NetworkStrategyEntity? =
