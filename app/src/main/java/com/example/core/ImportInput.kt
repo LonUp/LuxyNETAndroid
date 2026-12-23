@@ -8,6 +8,11 @@ import java.io.InputStream
 object ImportInput {
     const val MAX_BYTES = 8 * 1024 * 1024
     const val TOO_LARGE = "Import exceeds the 8 MiB size limit"
+    const val MAX_NODES = 4096
+    const val TOO_MANY_NODES = "Import contains too many server entries"
+    const val MAX_SUBSCRIPTION_URLS = 8
+    const val TOO_MANY_URLS = "Import contains too many subscription URLs"
+    private const val MAX_JSON_DEPTH = 32
 
     fun isWithinLimit(text: String): Boolean {
         if (text.length <= MAX_BYTES / 3) return true
@@ -30,6 +35,53 @@ object ImportInput {
         return true
     }
 
+    /** Bound recursion and fan-out before invoking the platform's recursive JSON parser. */
+    internal fun checkJsonStructure(
+        text: String,
+        label: String,
+        maxSeparators: Int = 100_000,
+        checkCancelled: () -> Unit = {}
+    ) {
+        val scope = CharArray(MAX_JSON_DEPTH)
+        var depth = 0
+        var separators = 0
+        var quote = '\u0000'
+        var escaped = false
+        var previous = '\u0000'
+        for (index in text.indices) {
+            if (index % 4096 == 0) checkCancelled()
+            val char = text[index]
+            if (quote != '\u0000') {
+                if (escaped) escaped = false
+                else if (char == '\\') escaped = true
+                else if (char == quote) {
+                    quote = '\u0000'
+                    previous = char
+                }
+                continue
+            }
+            when (char) {
+                '"', '\'' -> {
+                    // JSONTokener can otherwise consume a quote as part of a bare token.
+                    require(previous == '{' || previous == '[' || previous == ',' || previous == ':')
+                    quote = char
+                }
+                '{', '[' -> {
+                    if (depth == scope.size) throw ImportStructureLimit("$label is nested too deeply")
+                    scope[depth++] = if (char == '{') '}' else ']'
+                }
+                '}', ']' -> require(depth > 0 && scope[--depth] == char)
+                ',', ':' -> if (++separators > maxSeparators) {
+                    throw ImportStructureLimit("$label contains too many entries")
+                }
+                // Disallow lenient JSONTokener comments and alternate separators.
+                '/', '#', '\\', ';', '=', '\u0000' -> throw IllegalArgumentException("Invalid $label")
+            }
+            if (char > ' ') previous = char
+        }
+        require(depth == 0 && quote == '\u0000')
+    }
+
     fun readText(input: InputStream): String {
         val bytes = ByteArrayOutputStream(16 * 1024)
         val buffer = ByteArray(8 * 1024)
@@ -46,3 +98,4 @@ object ImportInput {
 }
 
 class ImportTooLargeException : IOException(ImportInput.TOO_LARGE)
+internal class ImportStructureLimit(message: String) : IllegalArgumentException(message)

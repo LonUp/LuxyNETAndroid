@@ -6,6 +6,7 @@ import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
 import com.example.data.model.SourceType
 import com.example.data.model.TransportType
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,11 +30,11 @@ object RawXrayJsonSanitizer {
 
     fun looksLikeJsonConfig(rawInput: String): Boolean {
         val t = rawInput.trim()
-        return (t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
+        return t.startsWith("{") || t.startsWith("[")
     }
 
     private fun qualify(prefix: String, key: String): String =
-        if (prefix.isEmpty()) key else "$prefix.$key"
+        if (prefix.length >= 160) prefix else (if (prefix.isEmpty()) key.take(160) else "$prefix.${key.take(160)}").take(160)
 
     private fun sanitizeArrayRecursive(
         source: JSONArray,
@@ -305,14 +306,16 @@ object RawXrayJsonSanitizer {
         remark: String,
         subscriptionId: String?,
         groupName: String,
-        failures: MutableList<String>
-    ): List<ServerProfileEntity> {
+        failures: MutableList<String>,
+        nodes: MutableList<ServerProfileEntity>,
+        countNode: () -> Unit
+    ) {
         val protocol = outbound.optString("protocol", "").lowercase()
-        if (protocol in SKIP_OUTBOUND_PROTOCOLS) return emptyList()
+        if (protocol in SKIP_OUTBOUND_PROTOCOLS) return
         val settings = outbound.optJSONObject("settings")
         val endpoints = settings?.optJSONArray(if (protocol in setOf("vless", "vmess")) "vnext" else "servers")
-        val nodes = mutableListOf<ServerProfileEntity>()
         fun add(endpoint: JSONObject?, credential: JSONObject?) {
+            countNode()
             val node = parseOutbound(outbound, remark, subscriptionId, groupName, endpoint, credential)
             if (node == null) failures += "Malformed or unsupported stable Xray outbound"
             else nodes += node
@@ -322,6 +325,7 @@ object RawXrayJsonSanitizer {
         } else for (i in 0 until endpoints.length()) {
             val endpoint = endpoints.optJSONObject(i)
             if (endpoint == null) {
+                countNode()
                 failures += "Malformed Xray server entry"
                 continue
             }
@@ -329,44 +333,48 @@ object RawXrayJsonSanitizer {
             if (credentials == null || credentials.length() == 0) add(endpoint, null)
             else for (j in 0 until credentials.length()) {
                 val credential = credentials.optJSONObject(j)
-                if (credential == null) failures += "Malformed Xray user entry"
-                else add(endpoint, credential)
+                if (credential == null) {
+                    countNode()
+                    failures += "Malformed Xray user entry"
+                } else add(endpoint, credential)
             }
         }
-        return nodes
     }
 
     private fun extractNodesFromConfig(
         config: JSONObject,
         subscriptionId: String?,
         groupName: String,
-        failures: MutableList<String>
-    ): List<ServerProfileEntity> {
+        failures: MutableList<String>,
+        nodes: MutableList<ServerProfileEntity>,
+        countNode: () -> Unit
+    ) {
         val configRemarks = config.optString("remarks", "").trim()
         val outbounds = config.optJSONArray("outbounds")
-        val nodes = mutableListOf<ServerProfileEntity>()
         if (outbounds != null) {
             for (i in 0 until outbounds.length()) {
                 val ob = outbounds.optJSONObject(i)
                 if (ob == null) {
+                    countNode()
                     failures += "Outbound ${i + 1}: expected an Xray outbound object"
                     continue
                 }
-                nodes += extractOutboundNodes(ob, configRemarks, subscriptionId, groupName, failures)
+                extractOutboundNodes(ob, configRemarks, subscriptionId, groupName, failures, nodes, countNode)
             }
         } else if (config.has("protocol") && config.has("settings")) {
-            nodes += extractOutboundNodes(config, configRemarks, subscriptionId, groupName, failures)
+            extractOutboundNodes(config, configRemarks, subscriptionId, groupName, failures, nodes, countNode)
         }
         else {
             failures += "Expected an Xray configuration with outbounds; Clash and sing-box are not supported"
         }
-        return nodes
     }
 
     fun sanitizeRawXrayJson(
         rawJson: String,
         subscriptionId: String? = null,
-        groupName: String = "Imported"
+        groupName: String = "Imported",
+        includeSanitizedJson: Boolean = true,
+        checkCancelled: () -> Unit = {}
     ): SanitizedImportResult {
         if (!ImportInput.isWithinLimit(rawJson)) {
             return SanitizedImportResult("{}", emptyList(), emptyList(), listOf(ImportInput.TOO_LARGE))
@@ -378,36 +386,47 @@ object RawXrayJsonSanitizer {
         val stripped = mutableListOf<String>()
         val extracted = mutableListOf<ServerProfileEntity>()
         val failures = mutableListOf<String>()
+        var candidates = 0
+        val countNode = {
+            checkCancelled()
+            if (++candidates > ImportInput.MAX_NODES) throw ImportStructureLimit(ImportInput.TOO_MANY_NODES)
+        }
         return try {
+            ImportInput.checkJsonStructure(trimmed, "Xray JSON", checkCancelled = checkCancelled)
             if (trimmed.startsWith("[")) {
                 val arr = JSONArray(trimmed)
-                val cleanArr = JSONArray()
+                val cleanArr = if (includeSanitizedJson) JSONArray() else null
                 for (i in 0 until arr.length()) {
+                    checkCancelled()
                     val item = arr.optJSONObject(i)
                     if (item == null) {
                         failures += "Config ${i + 1}: expected an Xray object"
                         continue
                     }
                     val cleanObj = sanitizeSingleObject(item, stripped, "[$i]")
-                    cleanArr.put(cleanObj)
-                    extracted += extractNodesFromConfig(cleanObj, subscriptionId, groupName, failures)
+                    cleanArr?.put(cleanObj)
+                    extractNodesFromConfig(cleanObj, subscriptionId, groupName, failures, extracted, countNode)
                 }
                 SanitizedImportResult(
-                    sanitizedJson = cleanArr.toString(2),
+                    sanitizedJson = cleanArr?.toString().orEmpty(),
                     extractedNodes = extracted,
                     strippedDirectives = stripped.distinct(),
                     failures = failures
                 )
             } else {
                 val cleanObj = sanitizeSingleObject(JSONObject(trimmed), stripped, "")
-                extracted += extractNodesFromConfig(cleanObj, subscriptionId, groupName, failures)
+                extractNodesFromConfig(cleanObj, subscriptionId, groupName, failures, extracted, countNode)
                 SanitizedImportResult(
-                    sanitizedJson = cleanObj.toString(2),
+                    sanitizedJson = if (includeSanitizedJson) cleanObj.toString() else "",
                     extractedNodes = extracted,
                     strippedDirectives = stripped.distinct(),
                     failures = failures
                 )
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (limited: ImportStructureLimit) {
+            SanitizedImportResult("{}", emptyList(), emptyList(), listOf(limited.message.orEmpty()))
         } catch (_: Exception) {
             SanitizedImportResult("{}", emptyList(), emptyList(), listOf("Invalid Xray JSON"))
         }

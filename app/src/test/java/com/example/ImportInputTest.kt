@@ -2,6 +2,7 @@ package com.example
 
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
+import com.example.core.ProxyUriParser
 import com.example.data.import.LinkImporter
 import java.io.ByteArrayInputStream
 import org.junit.Assert.assertEquals
@@ -33,5 +34,30 @@ class ImportInputTest {
     @Test fun streamPreservesValidUtf8Text() {
         val text = "سرور \ud83c\udf0d\n{\"outbounds\":[]}"
         assertEquals(text, ImportInput.readText(ByteArrayInputStream(text.toByteArray(Charsets.UTF_8))))
+    }
+
+    @Test fun rejectsDeepAndWideJsonEvenWhenItFitsUnderTheByteCap() {
+        val nested = "{\"outbounds\":[],\"metadata\":" + "[".repeat(32) + "0" + "]".repeat(32) + "}"
+        val wide = "{\"outbounds\":[],\"metadata\":[" + "0,".repeat(100_001) + "0]}"
+        for ((json, reason) in listOf(
+            nested to "Xray JSON is nested too deeply",
+            wide to "Xray JSON contains too many entries"
+        )) {
+            assertTrue(ImportInput.isWithinLimit(json))
+            val report = ProxyUriParser.parseBatchWithReport(json)
+            assertTrue(report.nodes.isEmpty())
+            assertEquals(listOf(reason), report.failures)
+        }
+    }
+
+    @Test fun capsJsonNodesAndBulkUrlsBeforeReturningAnyImportResults() {
+        val outbound = """{"protocol":"socks","settings":{"servers":[{"address":"test.example","port":1080}]}}"""
+        val outbounds = List(ImportInput.MAX_NODES + 1) { outbound }.joinToString(",")
+        val report = ProxyUriParser.parseBatchWithReport("""{"outbounds":[$outbounds]}""")
+        assertTrue(report.nodes.isEmpty())
+        assertEquals(listOf(ImportInput.TOO_MANY_NODES), report.failures)
+        val urls = (0..ImportInput.MAX_SUBSCRIPTION_URLS).joinToString("\n") { "https://example.test/$it" }
+        val result = LinkImporter.handleMany("socks://test.example:1080\n$urls").single() as LinkImporter.Result.Unsupported
+        assertEquals(ImportInput.TOO_MANY_URLS, result.reason)
     }
 }

@@ -131,6 +131,7 @@ object ProxyUriParser {
     private fun parseVmess(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
         val payload = raw.substring(raw.indexOf("://") + 3).substringBefore('#').trim()
         val jsonStr = decodeBase64Safe(payload) ?: return null
+        ImportInput.checkJsonStructure(jsonStr, "VMess JSON")
         val json = JSONObject(jsonStr)
         val address = json.optString("add", "").trim()
         val port = json.optString("port", "").toIntOrNull() ?: return null
@@ -352,7 +353,8 @@ object ProxyUriParser {
         rawInput: String,
         subscriptionId: String? = null,
         groupName: String = "Local",
-        topN: Int = 0
+        topN: Int = 0,
+        checkCancelled: () -> Unit = {}
     ): BatchParseReport {
         if (!ImportInput.isWithinLimit(rawInput)) {
             return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportInput.TOO_LARGE))
@@ -363,7 +365,9 @@ object ProxyUriParser {
             decodeBase64Safe(trimmed) ?: trimmed
         } else trimmed
         if (RawXrayJsonSanitizer.looksLikeJsonConfig(decoded)) {
-            val result = RawXrayJsonSanitizer.sanitizeRawXrayJson(decoded, subscriptionId, groupName)
+            val result = RawXrayJsonSanitizer.sanitizeRawXrayJson(
+                decoded, subscriptionId, groupName, includeSanitizedJson = false, checkCancelled = checkCancelled
+            )
             val kept = if (topN > 0) result.extractedNodes.take(topN) else result.extractedNodes
             return BatchParseReport(kept, result.extractedNodes.size, result.extractedNodes.size - kept.size,
                 result.strippedDirectives, result.failures)
@@ -373,6 +377,10 @@ object ProxyUriParser {
         decoded.lineSequence().map(String::trim)
             .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
             .forEachIndexed { index, line ->
+                checkCancelled()
+                if (index >= ImportInput.MAX_NODES) {
+                    return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportInput.TOO_MANY_NODES))
+                }
                 val node = parseSingleProxyUri(line, subscriptionId, groupName)
                 if (node == null) failures += "Line ${index + 1}: malformed or unsupported stable Xray link"
                 else nodes += node

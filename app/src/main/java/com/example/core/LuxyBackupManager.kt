@@ -62,6 +62,7 @@ object LuxyBackupManager {
     private const val TAG_BITS = 128
     private const val AAD = "luxynet-backup|v1|PBKDF2WithHmacSHA256|100000"
     private const val MAX_PLAINTEXT_BYTES = ((ImportInput.MAX_BYTES - 1024) * 3 / 4) - TAG_BITS / 8
+    private const val MAX_PAYLOAD_SEPARATORS = 400_000
     private val random = SecureRandom()
 
     fun exportEncryptedBackup(
@@ -126,7 +127,7 @@ object LuxyBackupManager {
             put("settings", settingsJson)
         }
         val createdAtMs = System.currentTimeMillis()
-        val payload = JSONObject().apply {
+        val payloadJson = JSONObject().apply {
             put("format", FORMAT)
             put("version", CURRENT_VERSION)
             put("createdAtMs", createdAtMs)
@@ -136,7 +137,9 @@ object LuxyBackupManager {
             put("subscriptions", data.getJSONArray("subscriptions"))
             put("subscriptionNodePreferences", data.getJSONArray("subscriptionNodePreferences"))
             put("settings", settingsJson)
-        }.toString().toByteArray(Charsets.UTF_8)
+        }.toString()
+        ImportInput.checkJsonStructure(payloadJson, "Backup JSON", maxSeparators = MAX_PAYLOAD_SEPARATORS)
+        val payload = payloadJson.toByteArray(Charsets.UTF_8)
         require(payload.size <= MAX_PLAINTEXT_BYTES) { ImportInput.TOO_LARGE }
 
         val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
@@ -172,6 +175,7 @@ object LuxyBackupManager {
     fun importEncryptedBackup(rawBackup: String, passphrase: String): Result<BackupPayload> = runCatching {
         require(ImportInput.isWithinLimit(rawBackup)) { ImportInput.TOO_LARGE }
         require(passphrase.length >= 6) { "Passphrase must contain at least 6 characters" }
+        ImportInput.checkJsonStructure(rawBackup, "Backup envelope")
         val envelope = JSONObject(rawBackup)
         require(envelope.getString("format") == FORMAT) { "Unsupported backup format" }
         val envelopeVersion = envelope.getInt("version")
@@ -194,7 +198,9 @@ object LuxyBackupManager {
             doFinal(ciphertext)
         }
         val payload = try {
-            JSONObject(String(plaintext, Charsets.UTF_8))
+            val json = String(plaintext, Charsets.UTF_8)
+            ImportInput.checkJsonStructure(json, "Backup JSON", maxSeparators = MAX_PAYLOAD_SEPARATORS)
+            JSONObject(json)
         } finally {
             plaintext.fill(0)
         }
