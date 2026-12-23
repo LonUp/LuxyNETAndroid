@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.EncryptedConfigVault
 import com.example.core.ServerCountryResolver
 import com.example.data.model.ConnectionState
 import com.example.data.model.TunnelTelemetry
@@ -121,7 +122,8 @@ private fun ConnectionDetailsBody(
     val exitIpText = when {
         !connected -> "—"
         telemetry.exitIp?.isNotBlank() == true -> {
-            val wrappedIp = BidiText.isolateLtr(telemetry.exitIp.orEmpty(), locale)
+            val visibleIp = EncryptedConfigVault.sanitizeLogText(telemetry.exitIp.orEmpty(), telemetry.activeNode)
+            val wrappedIp = BidiText.isolateLtr(visibleIp, locale)
             val flag = telemetry.exitCountryCode?.let { ServerCountryResolver.flagEmoji(it) }.orEmpty()
             if (flag.isNotEmpty()) "$flag $wrappedIp" else wrappedIp
         }
@@ -142,13 +144,13 @@ private fun ConnectionDetailsBody(
         HorizontalDivider(color = colors.outlineVariant)
         if (connected) {
             DetailTrafficRow(
-                label = stringResource(R.string.details_total),
+                label = stringResource(R.string.details_proxied_traffic),
                 downloadSize = DataSizeFormat.format(telemetry.rxBytes, language),
                 uploadSize = DataSizeFormat.format(telemetry.txBytes, language)
             )
         } else {
             DetailValueRow(
-                label = stringResource(R.string.details_total),
+                label = stringResource(R.string.details_proxied_traffic),
                 value = "—"
             )
         }
@@ -161,32 +163,31 @@ private fun DetailTrafficRow(
     uploadSize: String
 ) {
     val colors = LocalLuxyColors.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false
-        )
-        if (LocalDensity.current.fontScale * LocalThemeConfig.current.fontScale >= 1.3f) {
+    val title: @Composable (Modifier) -> Unit = { modifier ->
+        Text(label, modifier = modifier, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+    if (LocalDensity.current.fontScale * LocalThemeConfig.current.fontScale >= 1.3f) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            title(Modifier)
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 TrafficAmount(arrow = "↓", size = downloadSize)
                 TrafficAmount(arrow = "↑", size = uploadSize)
             }
-        } else {
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            title(Modifier.weight(1f))
             Row(
-                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 TrafficAmount(arrow = "↓", size = downloadSize)
                 TrafficAmount(arrow = "↑", size = uploadSize)

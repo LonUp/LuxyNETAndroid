@@ -67,6 +67,7 @@ import androidx.compose.ui.platform.testTag
 import com.example.R
 import com.example.core.ConfigIdentityLabel
 import com.example.core.ErrorClassifier
+import com.example.core.EncryptedConfigVault
 import com.example.core.SmartCleanupAnalyzer
 import com.example.data.model.ErrorCategory
 import com.example.data.model.SmartCleanupCategory
@@ -403,7 +404,9 @@ fun SmartCleanupSheet(
     }
 
     trashEntries.firstOrNull { it.id == selectedTrashDetailId }?.let { entry ->
-        val fullName = entry.profileName.ifBlank { entry.label.ifBlank { entry.profileId } }
+        val fullName = EncryptedConfigVault.sanitizeLogText(
+            entry.profileName.ifBlank { entry.label.ifBlank { entry.profileId } }, entry.profile
+        )
         val category = trashCategoryTitle(entry.category)
         val source = trashSourceTitle(entry.sourceType)
         AlertDialog(
@@ -420,7 +423,10 @@ fun SmartCleanupSheet(
                     Text(fullName, style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
                     Text(stringResource(R.string.cleanup_source, source))
                     Text(stringResource(R.string.cleanup_trash_category, category))
-                    Text(stringResource(R.string.cleanup_trash_reason, entry.reason.ifBlank { "—" }))
+                    Text(stringResource(
+                        R.string.cleanup_trash_reason,
+                        EncryptedConfigVault.sanitizeLogText(entry.reason, entry.profile).ifBlank { "—" }
+                    ))
                     Text(
                         stringResource(
                             R.string.cleanup_trash_deleted,
@@ -775,7 +781,7 @@ private fun CleanupItemRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = item.profile.name,
+                    text = EncryptedConfigVault.sanitizeLogText(item.profile.name, item.profile),
                     modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface,
@@ -806,7 +812,7 @@ private fun CleanupItemRow(
                             R.string.cleanup_evidence_failure_count,
                             Digits.localize(item.profile.consecutiveFailures.toString(), language)
                         )
-                    } else item.reason,
+                    } else EncryptedConfigVault.sanitizeLogText(item.reason, item.profile),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                     maxLines = 2,
@@ -835,14 +841,10 @@ private fun CleanupItemRow(
 private fun cleanupEvidenceText(item: SmartCleanupItem, language: String): String? {
     val locale = LocalConfiguration.current.locales[0]
     val profile = item.profile
-    val endpoint = if (profile.address.isNotBlank()) {
-        val portPart = if (profile.port > 0) ":${profile.port}" else ""
-        BidiText.isolateLtr(
-            "${profile.protocol.uppercase(Locale.ROOT)} · ${profile.address}$portPart",
-            locale
-        )
-    } else {
-        null
+    val endpoint = EncryptedConfigVault.endpointForDisplay(
+        profile, stringResource(R.string.locked_vault_endpoint)
+    )?.let { address ->
+        BidiText.isolateLtr("${profile.protocol.uppercase(Locale.ROOT)} · $address", locale)
     }
     fun dateText(ms: Long): String =
         BidiText.isolateLtr(AppDateFormat.date(ms, language), locale)
@@ -864,7 +866,7 @@ private fun cleanupEvidenceText(item: SmartCleanupItem, language: String): Strin
         profile.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { raw ->
             if (language == "fa") {
                 UiText.translate(language, ErrorClassifier.userMessageFor(ErrorCategory.parse(profile.lastErrorCategory)))
-            } else raw
+            } else EncryptedConfigVault.sanitizeLogText(raw, profile)
         }
     } else {
         null
@@ -977,7 +979,9 @@ private fun TrashEntryRow(
 ) {
     val colors = LocalLuxyColors.current
     val categoryText = trashCategoryTitle(entry.category)
-    val fullName = entry.profileName.ifBlank { entry.label.ifBlank { entry.profileId } }
+    val fullName = EncryptedConfigVault.sanitizeLogText(
+        entry.profileName.ifBlank { entry.label.ifBlank { entry.profileId } }, entry.profile
+    )
     val deleted = BidiText.isolateLtr(AppDateFormat.date(entry.deletedAt, language), locale)
     val expires = BidiText.isolateLtr(AppDateFormat.date(entry.expiresAt, language), locale)
     Surface(
@@ -1022,7 +1026,7 @@ private fun TrashEntryRow(
                 )
                 if (categoryText.isNotBlank() || entry.reason.isNotBlank()) {
                     Text(
-                        text = listOf(categoryText, entry.reason)
+                        text = listOf(categoryText, EncryptedConfigVault.sanitizeLogText(entry.reason, entry.profile))
                             .filter { it.isNotBlank() }
                             .joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,

@@ -118,6 +118,12 @@
     <string name="sub_allowance_label">Allowance</string>
     <string name="sub_expires_label">Expires</string>
     <string name="sub_quota_not_reported">Usage and expiry not reported</string>
+    <string name="sub_reported_usage">Reported usage</string>
+    <string name="sub_no_expiry">No expiry</string>
+    <string name="sub_refresh_schedule_value">Refresh: %1$s</string>
+    <string name="sub_schedule_manual">Manual / Off</string>
+    <string name="sub_schedule_hourly">Every hour</string>
+    <string name="sub_schedule_hours">Every %1$s hours</string>
     <string name="sub_not_reported_group">%1$s not reported</string>
     <string name="sub_expand_details_cd">Show subscription details</string>
     <string name="sub_collapse_details_cd">Hide subscription details</string>
@@ -150,7 +156,8 @@
     <string name="minimal_failover">Switching server…</string>
     <string name="details_title">Connection Details</string>
     <string name="details_ip">IP</string>
-    <string name="details_total">Total</string>
+    <string name="details_proxied_traffic">Proxied traffic</string>
+    <string name="locked_vault_endpoint">Locked Vault Endpoint</string>
     <string name="details_unknown">Unknown</string>
     <string name="details_checking">Checking…</string>
     <string name="details_status_connecting">Connecting…</string>

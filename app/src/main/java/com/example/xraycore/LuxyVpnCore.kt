@@ -14,7 +14,7 @@ internal class LuxyVpnCore(private val backend: TunnelBackend) {
     fun startCore(node: ServerProfileEntity, settings: StabilitySettings, attempt: Long) {
         val endpoint = VerificationEndpoint.allocate()
         val json = XrayConfigCompiler.compileXrayConfig(node, settings, emptyList(), endpoint)
-        preparedConfig.set(PreparedConfig(attempt, json, endpoint))
+        preparedConfig.getAndSet(PreparedConfig(attempt, json, endpoint))?.endpoint?.retire()
     }
 
     suspend fun attachTun(attempt: Long, tunFd: Int): Result<Unit> {
@@ -26,14 +26,19 @@ internal class LuxyVpnCore(private val backend: TunnelBackend) {
     }
 
     fun endpoint(attempt: Long): VerificationEndpoint? =
-        preparedConfig.get()?.takeIf { it.attempt == attempt }?.endpoint
+        preparedConfig.get()?.takeIf { it.attempt == attempt && !it.endpoint.retired.isCompleted }?.endpoint
+
+    fun retireEndpoint(throughAttempt: Long) {
+        preparedConfig.get()?.takeIf { it.attempt <= throughAttempt }?.endpoint?.retire()
+    }
 
     fun stopCore(throughAttempt: Long): kotlinx.coroutines.Deferred<Unit> {
-        preparedConfig.updateAndGet { it?.takeUnless { config -> config.attempt <= throughAttempt } }
+        val previous = preparedConfig.getAndUpdate { it?.takeUnless { config -> config.attempt <= throughAttempt } }
+        previous?.takeIf { it.attempt <= throughAttempt }?.endpoint?.retire()
         return backend.stop(throughAttempt)
     }
 
-    fun queryTrafficStats(): Pair<Long, Long> = backend.queryTrafficStats()
+    fun queryTrafficStats(attempt: Long): Pair<Long, Long>? = backend.queryTrafficStats(attempt)
 
     fun lastCoreError(): String? = backend.lastCoreError()
 

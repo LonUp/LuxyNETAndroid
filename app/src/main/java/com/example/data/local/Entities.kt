@@ -89,17 +89,17 @@ data class SubscriptionEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val name: String,
     val url: String,
-    val autoUpdateHours: Int = 12,
+    val autoUpdateHours: Int = com.example.core.SubscriptionRefreshSchedule.DEFAULT.hours,
     val lastUpdatedAt: Long? = null,
     val nodeCount: Int = 0,
     val lastStatus: String = "Idle",
     val lastError: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    /** Quota snapshot from the `subscription-userinfo` header; 0 means "not reported". */
-    val uploadBytes: Long = 0L,
-    val downloadBytes: Long = 0L,
-    val totalBytes: Long = 0L,
-    val expireAtEpochSec: Long = 0L,
+    /** Quota snapshot from `subscription-userinfo`. Null means the panel omitted that field. */
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val expireAtEpochSec: Long? = null,
     /** Panel-supplied title (`profile-title` header), falls back to [name]. */
     val profileTitle: String? = null,
     val isEnabledForConnection: Boolean = true,
@@ -109,7 +109,20 @@ data class SubscriptionEntity(
     val lastRefreshFailedAt: Long? = null,
     @ColumnInfo(defaultValue = "0") val refreshFailureCount: Int = 0,
     /** Last claimed refresh, cleared on completion or URL edit. This local state is not backed up. */
-    val refreshRequestToken: String? = null
+    val refreshRequestToken: String? = null,
+    /** Changes at restore or provider replacement, even when the previous fetch already committed. */
+    val refreshRevision: Long = 0
+)
+
+/** The portable settings still to apply after a restore commits its library changes. */
+@Entity(tableName = "pending_restore_settings")
+internal data class PendingRestoreSettings(
+    val selectedCountryCode: String?,
+    val manualConfigsEnabledForConnection: Boolean,
+    val language: String,
+    val themeJson: String,
+    val activeProfileId: String?,
+    @PrimaryKey val id: Int = 0
 )
 
 @Entity(

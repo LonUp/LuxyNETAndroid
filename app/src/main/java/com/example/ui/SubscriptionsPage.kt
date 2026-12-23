@@ -53,6 +53,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -76,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -105,7 +108,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
-import com.example.core.SubscriptionUserInfo
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
+import com.example.core.SubscriptionRefreshSchedule
+import com.example.core.SubscriptionUrlPolicy
+import com.example.core.userInfo
+import com.example.data.import.ImportSummary
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
 import com.example.data.model.DeletedBackupBatch
@@ -117,12 +125,13 @@ import com.example.i18n.AppDateFormat
 import com.example.i18n.BidiText
 import com.example.i18n.DataSizeFormat
 import com.example.i18n.Digits
+import com.example.i18n.UiText
 import com.example.ui.theme.LocalLuxyColors
 import com.example.ui.theme.LocalThemeConfig
 import java.text.NumberFormat
 import java.util.Locale
 import kotlinx.coroutines.delay
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlinx.coroutines.launch
 
 @Composable
 fun SubscriptionsPage(
@@ -132,12 +141,13 @@ fun SubscriptionsPage(
     snackbar: SnackbarHostState,
     onHome: () -> Unit,
     onRefresh: (String) -> Unit,
-    onSave: (String, String, String) -> Unit,
+    onSave: suspend (String, String, String, SubscriptionRefreshSchedule) -> Result<Unit>,
     onDelete: (String) -> Unit,
     standaloneServerCount: Int = 0,
     onImportClipboard: () -> Unit = {},
     onImportFile: () -> Unit = {},
-    onAddSubscriptionUrl: (url: String, name: String) -> Unit = { _, _ -> },
+    onAddSubscriptionUrl: suspend (String, String, SubscriptionRefreshSchedule) -> ImportSummary =
+        { _, _, _ -> ImportSummary() },
     manualConfigsEnabled: Boolean = true,
     manualProfiles: List<ServerProfileEntity> = emptyList(),
     manualCounts: ManualConfigCounts = ManualConfigCounts(total = standaloneServerCount),
@@ -171,7 +181,8 @@ fun SubscriptionsPage(
     onPermanentlyDeleteTrash: (List<String>) -> Unit = {},
     onExportBackup: (passphrase: String) -> Unit = {},
     onRequestRestoreBackup: () -> Unit = {},
-    onDismissCleanupSuggestions: (List<SmartCleanupItem>) -> Unit = {}
+    onDismissCleanupSuggestions: (List<SmartCleanupItem>) -> Unit = {},
+    networkFingerprint: String = ""
 ) {
     val colors = LocalLuxyColors.current
     val locale = LocalConfiguration.current.locales[0]
@@ -190,15 +201,16 @@ fun SubscriptionsPage(
     }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val hasExpiry = subscriptions.any { it.expireAtEpochSec > 0 }
-    LaunchedEffect(enabled) {
-        if (!enabled) {
+    val hasExpiry = subscriptions.any { (it.expireAtEpochSec ?: 0L) > 0L }
+    val pageScope = rememberCoroutineScope()
+    LaunchedEffect(managementEnabled) {
+        if (!managementEnabled) {
             showAddSheet = false
             showAddUrlForm = false
         }
     }
-    LaunchedEffect(lifecycle, hasExpiry) {
-        if (hasExpiry) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+    LaunchedEffect(lifecycle, hasExpiry, showManualOverlay) {
+        if (hasExpiry && !showManualOverlay) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 now = System.currentTimeMillis()
                 delay(60_000)
@@ -235,7 +247,8 @@ fun SubscriptionsPage(
             onMoveCleanupToTrash = onMoveCleanupToTrash,
             onRestoreTrash = onRestoreTrash,
             onPermanentlyDeleteTrash = onPermanentlyDeleteTrash,
-            onDismissCleanupSuggestions = onDismissCleanupSuggestions
+            onDismissCleanupSuggestions = onDismissCleanupSuggestions,
+            networkFingerprint = networkFingerprint
         )
         return
     }
@@ -484,10 +497,11 @@ fun SubscriptionsPage(
                         AddSubscriptionUrlForm(
                             enabled = enabled,
                             onDismiss = { showAddUrlForm = false },
-                            onAdd = { url, name ->
-                                if (enabled) {
-                                    onAddSubscriptionUrl(url, name)
-                                    showAddUrlForm = false
+                            onAdd = { url, name, schedule, complete ->
+                                pageScope.launch {
+                                    val result = onAddSubscriptionUrl(url, name, schedule)
+                                    complete(result)
+                                    if (result.subscriptions > 0) showAddUrlForm = false
                                 }
                             }
                         )
@@ -512,10 +526,11 @@ fun SubscriptionsPage(
                             subscription = subscription,
                             enabled = enabled,
                             onDismiss = { editingId = null },
-                            onSave = { name, url ->
-                                if (enabled) {
-                                    onSave(subscription.id, name, url)
-                                    editingId = null
+                            onSave = { name, url, schedule, complete ->
+                                pageScope.launch {
+                                    val result = onSave(subscription.id, name, url, schedule)
+                                    complete(result)
+                                    if (result.isSuccess && editingId == subscription.id) editingId = null
                                 }
                             }
                         )
@@ -765,9 +780,9 @@ private fun resolveSubscriptionStatus(
     subscription: SubscriptionEntity,
     nowEpochSec: Long
 ): SubscriptionStatus {
-    val used = SubscriptionUserInfo.usedBytes(subscription.uploadBytes, subscription.downloadBytes)
-    val expired = subscription.expireAtEpochSec > 0L && subscription.expireAtEpochSec <= nowEpochSec
-    val exhausted = subscription.totalBytes > 0L && used >= subscription.totalBytes
+    val quota = subscription.userInfo
+    val expired = quota.isExpired(nowEpochSec)
+    val exhausted = quota.isExhausted
     val failed = !subscription.lastError.isNullOrBlank() ||
         subscription.lastStatus.equals("Failed", ignoreCase = true)
     val hasSuccessfulSnapshot = subscription.lastUpdatedAt != null ||
@@ -799,15 +814,19 @@ private fun SubscriptionCard(
     val colors = LocalLuxyColors.current
     val numbers = remember(locale) { NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 1 } }
     fun isolated(value: String) = BidiText.isolateLtr(value, locale)
-    // Zero is the database sentinel for missing metadata, not an unlimited or zero-use plan.
-    val used = SubscriptionUserInfo.usedBytes(
-        subscription.uploadBytes,
-        subscription.downloadBytes
-    ).toDouble()
-    val total = subscription.totalBytes.takeIf { it > 0 }?.toDouble()
-    val usageKnown = used > 0
-    val remaining = if (usageKnown && total != null) (total - used).coerceAtLeast(0.0) else null
-    val expiry = subscription.expireAtEpochSec.takeIf { it > 0 }
+    val quota = subscription.userInfo
+    fun byteSize(bytes: Long) = DataSizeFormat.format(bytes, locale.language)
+    val used = quota.usedBytes
+    val total = quota.totalBytes
+    val remaining = quota.remainingBytes
+    val expiry = quota.expireAtEpochSec
+    val usageLabel = stringResource(if (used != null && !quota.hasCompleteUsage) R.string.sub_reported_usage else R.string.sub_used_label)
+    val showProgress = quota.hasCompleteUsage && quota.hasQuota
+    val expiryText = when (expiry) {
+        null -> ""
+        0L -> stringResource(R.string.sub_no_expiry)
+        else -> isolated(AppDateFormat.dateTime(expiry.coerceAtMost(Long.MAX_VALUE / 1000) * 1000, locale.language))
+    }
     val nowEpochSec = now / 1000L
     val status = resolveSubscriptionStatus(subscription, nowEpochSec)
     val usableServers = eligibleCount ?: subscription.nodeCount
@@ -817,30 +836,23 @@ private fun SubscriptionCard(
     val useForConnectionLabel = stringResource(R.string.sources_use_for_connection)
     val allUsageMetrics = listOf(
         SubscriptionUsageMetric(
-            label = stringResource(R.string.sub_used_label),
-            value = byteSize(used, locale),
-            reported = usageKnown
+            label = usageLabel,
+            value = used?.let(::byteSize).orEmpty(),
+            reported = used != null
         ),
         SubscriptionUsageMetric(
             label = stringResource(R.string.sub_remaining_label),
-            value = remaining?.let { byteSize(it, locale) } ?: "",
+            value = remaining?.let(::byteSize).orEmpty(),
             reported = remaining != null
         ),
         SubscriptionUsageMetric(
             label = stringResource(R.string.sub_allowance_label),
-            value = total?.let { byteSize(it, locale) } ?: "",
+            value = total?.let(::byteSize).orEmpty(),
             reported = total != null
         ),
         SubscriptionUsageMetric(
             label = stringResource(R.string.sub_expires_label),
-            value = expiry?.let {
-                isolated(
-                    AppDateFormat.dateTime(
-                        it.coerceAtMost(Long.MAX_VALUE / 1000) * 1000,
-                        locale.language
-                    )
-                )
-            } ?: "",
+            value = expiryText,
             reported = expiry != null,
             secondary = expiry?.takeIf { it > nowEpochSec }?.let {
                 timeLeft(it, nowEpochSec, numbers, locale)
@@ -912,6 +924,11 @@ private fun SubscriptionCard(
                     if (status != SubscriptionStatus.ACTIVE) {
                         SubscriptionStatusPill(status = status)
                     }
+                    Text(
+                        text = stringResource(R.string.sub_refresh_schedule_value, refreshScheduleLabel(subscription.autoUpdateHours)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
                 }
                 Column(
                     horizontalAlignment = Alignment.End,
@@ -962,14 +979,14 @@ private fun SubscriptionCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     when {
-                        usageKnown -> {
+                        used != null -> {
                             Text(
-                                text = stringResource(R.string.sub_used_label),
+                                text = usageLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant
                             )
                             Text(
-                                text = byteSize(used, locale),
+                                text = byteSize(used),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurface,
@@ -984,12 +1001,7 @@ private fun SubscriptionCard(
                                 color = colors.onSurfaceVariant
                             )
                             Text(
-                                text = isolated(
-                                    AppDateFormat.dateTime(
-                                        expiry.coerceAtMost(Long.MAX_VALUE / 1000) * 1000,
-                                        locale.language
-                                    )
-                                ),
+                                text = expiryText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurface,
@@ -1018,7 +1030,7 @@ private fun SubscriptionCard(
 
             if (expanded) {
                 val collapsedMetricLabel = when {
-                    usageKnown -> stringResource(R.string.sub_used_label)
+                    used != null -> usageLabel
                     expiry != null -> stringResource(R.string.sub_expires_label)
                     else -> null
                 }
@@ -1027,7 +1039,7 @@ private fun SubscriptionCard(
                 } else {
                     reportedMetrics
                 }
-                if (expandedMetrics.isNotEmpty() || (reportedMetrics.isNotEmpty() && missingMetrics.isNotEmpty()) || (usageKnown && total != null)) {
+                if (expandedMetrics.isNotEmpty() || (reportedMetrics.isNotEmpty() && missingMetrics.isNotEmpty()) || showProgress) {
                     HorizontalDivider(color = colors.outlineVariant)
                     Column(
                         modifier = Modifier
@@ -1081,14 +1093,14 @@ private fun SubscriptionCard(
                                 color = colors.onSurfaceVariant
                             )
                         }
-                        if (usageKnown && total != null) {
+                        if (showProgress) {
                             LinearProgressIndicator(
-                                progress = { (used / total).coerceIn(0.0, 1.0).toFloat() },
+                                progress = { quota.usageFraction },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(999.dp)),
-                                color = if (used >= total) colors.error else colors.primary,
+                                color = if (quota.isExhausted) colors.error else colors.primary,
                                 trackColor = colors.background
                             )
                         }
@@ -1816,13 +1828,17 @@ private fun AddConfigurationOptionRow(
 private fun AddSubscriptionUrlForm(
     enabled: Boolean,
     onDismiss: () -> Unit,
-    onAdd: (url: String, name: String) -> Unit
+    onAdd: (String, String, SubscriptionRefreshSchedule, (ImportSummary) -> Unit) -> Unit
 ) {
     val colors = LocalLuxyColors.current
-    var url by rememberSaveable { mutableStateOf("") }
+    val language = LocalConfiguration.current.locales[0].language
+    val invalidUrlMessage = stringResource(R.string.sub_url_invalid)
+    var url by remember { mutableStateOf("") }
     var name by rememberSaveable { mutableStateOf("") }
-    var attempted by rememberSaveable { mutableStateOf(false) }
-    val valid = validSubscriptionUrl(url.trim())
+    var schedule by rememberSaveable { mutableStateOf(SubscriptionRefreshSchedule.DEFAULT) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+    val canSubmit = enabled && !submitting
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = colors.primary,
         unfocusedBorderColor = colors.outline,
@@ -1856,8 +1872,8 @@ private fun AddSubscriptionUrlForm(
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
-                    enabled = enabled,
+                    onValueChange = { url = it; error = null },
+                    enabled = canSubmit,
                     label = { Text(urlLabel) },
                     placeholder = { Text(urlHint) },
                     modifier = Modifier.fillMaxWidth(),
@@ -1869,27 +1885,28 @@ private fun AddSubscriptionUrlForm(
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Next
                     ),
-                    isError = attempted && !valid
+                    isError = error != null
                 )
             }
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                enabled = enabled,
+                enabled = canSubmit,
                 label = { Text(stringResource(R.string.sub_name_optional)) },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 colors = fieldColors,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
             )
-            if (attempted && !valid) {
+            RefreshSchedulePicker(schedule, canSubmit) { schedule = it }
+            error?.let {
                 Text(
-                    text = stringResource(R.string.sub_url_invalid),
+                    text = UiText.translate(language, it),
                     color = colors.error,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-            if (!enabled) {
+            if (!enabled && !submitting) {
                 Text(
                     text = stringResource(R.string.sub_locked),
                     color = colors.error,
@@ -1900,14 +1917,23 @@ private fun AddSubscriptionUrlForm(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                TextButton(onClick = onDismiss) {
+                TextButton(onClick = onDismiss, enabled = !submitting) {
                     Text(stringResource(R.string.sub_cancel), color = colors.onSurfaceVariant)
                 }
                 TextButton(
-                    enabled = enabled,
+                    enabled = canSubmit,
                     onClick = {
-                        attempted = true
-                        if (valid && enabled) onAdd(url.trim(), name.trim())
+                        val invalid = subscriptionUrlError(url)
+                        if (invalid != null) {
+                            error = if (invalid == SubscriptionInputFailure.INVALID_URL) invalidUrlMessage else invalid.message
+                        } else {
+                            error = null
+                            submitting = true
+                            onAdd(url.trim(), name.trim(), schedule) { result ->
+                                submitting = false
+                                error = result.failures.firstOrNull()
+                            }
+                        }
                     }
                 ) {
                     Text(
@@ -1920,9 +1946,6 @@ private fun AddSubscriptionUrlForm(
         }
     }
 }
-
-private fun byteSize(bytes: Double, locale: Locale): String =
-    DataSizeFormat.format(bytes.toLong(), locale.language)
 
 @Composable
 private fun timeLeft(expiry: Long, now: Long, numbers: NumberFormat, locale: Locale): String {
@@ -1945,13 +1968,20 @@ private fun EditSubscriptionForm(
     subscription: SubscriptionEntity,
     enabled: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit
+    onSave: (String, String, SubscriptionRefreshSchedule, (Result<Unit>) -> Unit) -> Unit
 ) {
     val colors = LocalLuxyColors.current
+    val language = LocalConfiguration.current.locales[0].language
     var name by rememberSaveable(subscription.id) { mutableStateOf(subscription.name) }
-    var url by rememberSaveable(subscription.id) { mutableStateOf(subscription.url) }
-    var attempted by rememberSaveable(subscription.id) { mutableStateOf(false) }
-    val valid = name.isNotBlank() && validSubscriptionUrl(url.trim())
+    var url by remember(subscription.id) { mutableStateOf(subscription.url) }
+    var schedule by rememberSaveable(subscription.id) {
+        mutableStateOf(SubscriptionRefreshSchedule.entries.firstOrNull { it.hours == subscription.autoUpdateHours }
+            ?: SubscriptionRefreshSchedule.DEFAULT)
+    }
+    var invalidDetails by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+    val canSubmit = enabled && !submitting
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = colors.primary,
         unfocusedBorderColor = colors.outline,
@@ -1982,20 +2012,20 @@ private fun EditSubscriptionForm(
             )
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it },
-                enabled = enabled,
+                onValueChange = { name = it; invalidDetails = false; error = null },
+                enabled = canSubmit,
                 label = { Text(stringResource(R.string.sub_name)) },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 colors = fieldColors,
-                isError = attempted && name.isBlank()
+                isError = invalidDetails && name.isBlank()
             )
             val urlLabel = stringResource(R.string.sub_url)
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
-                    enabled = enabled,
+                    onValueChange = { url = it; invalidDetails = false; error = null },
+                    enabled = canSubmit,
                     label = { Text(urlLabel) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -2006,17 +2036,18 @@ private fun EditSubscriptionForm(
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Done
                     ),
-                    isError = attempted && !validSubscriptionUrl(url.trim())
+                    isError = error != null || (invalidDetails && name.isNotBlank())
                 )
             }
-            if (attempted && !valid) {
+            RefreshSchedulePicker(schedule, canSubmit) { schedule = it }
+            if (invalidDetails || error != null) {
                 Text(
-                    text = stringResource(R.string.sub_invalid),
+                    text = error?.let { UiText.translate(language, it) } ?: stringResource(R.string.sub_invalid),
                     color = colors.error,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-            if (!enabled) {
+            if (!enabled && !submitting) {
                 Text(
                     text = stringResource(R.string.sub_locked),
                     color = colors.error,
@@ -2027,14 +2058,22 @@ private fun EditSubscriptionForm(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                TextButton(onClick = onDismiss) {
+                TextButton(onClick = onDismiss, enabled = !submitting) {
                     Text(stringResource(R.string.sub_cancel), color = colors.onSurfaceVariant)
                 }
                 TextButton(
-                    enabled = enabled,
+                    enabled = canSubmit,
                     onClick = {
-                        attempted = true
-                        if (valid && enabled) onSave(name.trim(), url.trim())
+                        val invalid = subscriptionUrlError(url)
+                        invalidDetails = name.isBlank() || invalid == SubscriptionInputFailure.INVALID_URL
+                        error = invalid?.takeUnless { it == SubscriptionInputFailure.INVALID_URL }?.message
+                        if (!invalidDetails && error == null) {
+                            submitting = true
+                            onSave(name.trim(), url.trim(), schedule) { result ->
+                                submitting = false
+                                error = result.exceptionOrNull()?.message
+                            }
+                        }
                     }
                 ) {
                     Text(
@@ -2048,12 +2087,42 @@ private fun EditSubscriptionForm(
     }
 }
 
-private fun validSubscriptionUrl(value: String): Boolean {
-    val trimmed = value.trim()
-    if (!trimmed.startsWith("http://", ignoreCase = true) &&
-        !trimmed.startsWith("https://", ignoreCase = true)
-    ) {
-        return false
+private fun subscriptionUrlError(url: String): SubscriptionInputFailure? = try {
+    SubscriptionUrlPolicy.normalizeInput(url)
+    null
+} catch (failure: SubscriptionInputException) {
+    failure.reason
+}
+
+@Composable
+private fun refreshScheduleLabel(hours: Int): String = when (hours) {
+    SubscriptionRefreshSchedule.MANUAL.hours -> stringResource(R.string.sub_schedule_manual)
+    SubscriptionRefreshSchedule.HOURLY.hours -> stringResource(R.string.sub_schedule_hourly)
+    else -> stringResource(
+        R.string.sub_schedule_hours,
+        Digits.localize(hours.toString(), LocalConfiguration.current.locales[0].language)
+    )
+}
+
+@Composable
+private fun RefreshSchedulePicker(
+    schedule: SubscriptionRefreshSchedule,
+    enabled: Boolean,
+    onChange: (SubscriptionRefreshSchedule) -> Unit
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }, enabled = enabled) {
+            Text(stringResource(R.string.sub_refresh_schedule_value, refreshScheduleLabel(schedule.hours)))
+            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            SubscriptionRefreshSchedule.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(refreshScheduleLabel(option.hours)) },
+                    onClick = { open = false; onChange(option) }
+                )
+            }
+        }
     }
-    return trimmed.toHttpUrlOrNull() != null
 }

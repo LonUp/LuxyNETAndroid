@@ -17,6 +17,15 @@ interface ServerProfileDao {
     @Query("SELECT * FROM server_profiles WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ServerProfileEntity?
 
+    @Query("SELECT * FROM server_profiles WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<ServerProfileEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM server_profiles WHERE id = :id)")
+    suspend fun exists(id: String): Boolean
+
+    @Query("SELECT id FROM server_profiles ORDER BY isPinned DESC, createdAt DESC LIMIT 1")
+    suspend fun firstId(): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(profile: ServerProfileEntity)
 
@@ -77,8 +86,20 @@ interface SubscriptionDao {
     @Query("SELECT * FROM subscriptions WHERE id = :id")
     suspend fun getById(id: String): SubscriptionEntity?
 
+    @Query("SELECT id, url FROM subscriptions ORDER BY createdAt DESC")
+    suspend fun getUrls(): List<SubscriptionUrlRow>
+
+    @Query("""
+        SELECT id, autoUpdateHours, createdAt, lastUpdatedAt, lastRefreshFailedAt, refreshFailureCount
+        FROM subscriptions WHERE :id IS NULL OR id = :id
+    """)
+    suspend fun getAlarmStates(id: String?): List<SubscriptionAlarmState>
+
     @Query("UPDATE subscriptions SET refreshRequestToken = :token WHERE id = :id")
     suspend fun claimRefresh(id: String, token: String)
+
+    @Query("UPDATE subscriptions SET refreshRequestToken = NULL, refreshRevision = refreshRevision + 1")
+    suspend fun invalidateRefreshes()
 
     @Query("""
         UPDATE subscriptions
@@ -107,6 +128,17 @@ interface SubscriptionDao {
     suspend fun setEnabledForConnection(id: String, enabled: Boolean)
 }
 
+data class SubscriptionUrlRow(val id: String, val url: String)
+
+data class SubscriptionAlarmState(
+    val id: String,
+    val autoUpdateHours: Int,
+    val createdAt: Long,
+    val lastUpdatedAt: Long?,
+    val lastRefreshFailedAt: Long?,
+    val refreshFailureCount: Int
+)
+
 @Dao
 interface RoutingRuleDao {
     @Query("SELECT * FROM routing_rules ORDER BY priority ASC, name ASC")
@@ -129,6 +161,18 @@ interface RoutingRuleDao {
 
     @Query("DELETE FROM routing_rules WHERE managedKey LIKE 'geo-%'")
     suspend fun deleteManagedGeoRules()
+}
+
+@Dao
+internal interface PendingRestoreSettingsDao {
+    @Query("SELECT * FROM pending_restore_settings WHERE id = 0")
+    suspend fun get(): PendingRestoreSettings?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(settings: PendingRestoreSettings)
+
+    @Query("DELETE FROM pending_restore_settings WHERE id = 0")
+    suspend fun clear()
 }
 
 @Dao

@@ -37,7 +37,7 @@ object XrayEngine {
     private val lifecycle = NativeCoreLifecycle(
         Executors.newSingleThreadExecutor { Thread(it, "xray-start").apply { isDaemon = true } },
         Executors.newSingleThreadExecutor { Thread(it, "xray-stop").apply { isDaemon = true } }
-    ) { emit("core stop failed: ${it.message}") }
+    ) { emit("core stop failed") }
 
     @Volatile
     private var logger: ((String) -> Unit)? = null
@@ -57,8 +57,8 @@ object XrayEngine {
                 val assets = CoreRoutingAssets.directory(app)
                 Libv2ray.initCoreEnv(assets.absolutePath, xudpKey(app))
                 initialized.set(true)
-                emit("core environment ready (${version()})")
-            }.onFailure { emit("core environment failed: ${it.message}") }
+                emit("core environment ready")
+            }.onFailure { emit("core environment failed") }
         }
     }
 
@@ -74,10 +74,11 @@ object XrayEngine {
         return lifecycle.startTunnel(
             attempt,
             create = { controller(context, configJson, tunFd) {
+                endpoint.retire()
                 if (lifecycle.ownsTunnel(attempt)) onStopped(attempt)
             } },
             requireReady = endpoint::requireReady
-        ).onFailure { emit("core start failed: ${it.message}") }
+        ).onFailure { emit("core start failed") }
     }
 
     internal suspend fun <T> withProbe(
@@ -100,7 +101,7 @@ object XrayEngine {
 
     fun version(): String = runCatching { Libv2ray.checkVersionX() }.getOrDefault("unavailable")
     fun lastCoreError(): String? = lifecycle.tunnelCore()?.lastError()
-    fun queryTrafficStats(): Pair<Long, Long> = lifecycle.tunnelCore()?.trafficStats() ?: (0L to 0L)
+    internal fun queryTrafficStats(attempt: Long): Pair<Long, Long>? = lifecycle.tunnelCore(attempt)?.trafficStats()
 
     internal fun parseOutboundTrafficStats(stats: String?): Pair<Long, Long> {
         if (stats.isNullOrBlank()) return 0L to 0L
@@ -154,10 +155,9 @@ object XrayEngine {
         }.getOrDefault(false)
     }
 
-    private fun emit(message: String) {
-        val sanitized = SensitiveDataRedactor.redact(message).take(MAX_CORE_ERROR_LENGTH)
-        Log.i(TAG, sanitized)
-        logger?.invoke(sanitized)
+    private fun emit(status: String) {
+        Log.i(TAG, status)
+        logger?.invoke(status)
     }
 
     private class Controller(
@@ -184,7 +184,7 @@ object XrayEngine {
         override fun lastError(): String? = callback.lastError.get()
     }
 
-    private class Callback(private val onStopped: () -> Unit) : CoreCallbackHandler {
+    internal class Callback(private val onStopped: () -> Unit) : CoreCallbackHandler {
         val lastError = AtomicReference<String?>(null)
 
         override fun startup(): Long {
@@ -202,7 +202,8 @@ object XrayEngine {
             if (code != 0L && !message.isNullOrBlank()) {
                 val line = "[$code] ${SensitiveDataRedactor.redact(message).take(MAX_CORE_ERROR_LENGTH)}"
                 lastError.set(line)
-                Log.w(TAG, "core status $line")
+                // Native messages can contain arbitrary endpoints, paths and credentials.
+                Log.w(TAG, "core callback: error")
             }
             return 0
         }

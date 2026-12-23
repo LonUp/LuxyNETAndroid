@@ -9,6 +9,7 @@ import com.example.core.LuxyBackupManager
 import com.example.core.ServerCountryResolver
 import com.example.core.SubscriptionNodePreference
 import com.example.data.local.LuxyVpnDatabase
+import com.example.data.local.PendingRestoreSettings
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.SubscriptionEntity
@@ -26,6 +27,10 @@ data class BackupRestoreSummary(
     val skippedDuplicates: Int,
     val restoredSubscriptions: Int,
     val updatedPreferences: Int
+)
+
+internal class RestoreReconciliationException(cause: Throwable) : IllegalStateException(
+    "Backup data was restored, but settings could not be applied. Try again before connecting.", cause
 )
 
 /** Coordinates encrypted backup serialization with Room and app settings persistence. */
@@ -54,15 +59,17 @@ object BackupRepositoryHelper {
         dataStore: SettingsDataStore,
         rawBackup: String,
         passphrase: String,
-        countryDetector: CountryDetector = CountryDetector()
+        countryDetector: CountryDetector = CountryDetector(),
+        applyLocale: suspend (String) -> Unit = {}
     ): Result<BackupRestoreSummary> = captureCancellable {
+        reconcilePendingSettings(db, dataStore, applyLocale)
         val payload = LuxyBackupManager.importEncryptedBackup(rawBackup, passphrase).getOrThrow()
         var restoredProfiles = 0
         var skippedDuplicates = 0
         var restoredSubscriptions = 0
         var updatedPreferences = 0
 
-        val resolvedActiveProfileId = db.withTransaction {
+        val pending = db.withTransaction {
             val subscriptionDao = db.subscriptionDao()
             val profileDao = db.serverProfileDao()
             val subscriptionsById = subscriptionDao.getAll().associateByTo(LinkedHashMap()) { it.id }
@@ -231,20 +238,22 @@ object BackupRepositoryHelper {
                 }
             }
 
-            payload.settings.activeProfileId
-                ?.let(restoredProfileIds::get)
-                ?.takeIf { activeId -> profilesAfterManualRestore.any { it.id == activeId } }
+            val settings = payload.settings
+            val toApply = PendingRestoreSettings(
+                selectedCountryCode = ServerCountryResolver.normalizeCode(settings.selectedCountryCode),
+                manualConfigsEnabledForConnection = settings.manualConfigsEnabledForConnection,
+                language = settings.language.takeIf { it in LocaleManager.available } ?: LocaleManager.DEFAULT_TAG,
+                themeJson = ThemeCodec.encode(ThemeCodec.normalize(settings.theme)),
+                activeProfileId = settings.activeProfileId?.let(restoredProfileIds::get)
+            )
+            db.pendingRestoreSettingsDao().save(toApply)
+            // Same-URL restores can replace node preferences as well. A fetch begun before
+            // this transaction must never apply a success or a failure to the restored library.
+            subscriptionDao.invalidateRefreshes()
+            toApply
         }
 
-        dataStore.updateSettings { current ->
-            current.copy(
-                selectedCountryCode = ServerCountryResolver.normalizeCode(payload.settings.selectedCountryCode),
-                manualConfigsEnabledForConnection = payload.settings.manualConfigsEnabledForConnection,
-                language = payload.settings.language.takeIf { it in LocaleManager.available } ?: "fa",
-                theme = ThemeCodec.normalize(payload.settings.theme),
-                activeProfileId = resolvedActiveProfileId ?: current.activeProfileId
-            )
-        }
+        applyPendingSettings(db, dataStore, pending, applyLocale)
 
         BackupRestoreSummary(
             restoredProfiles = restoredProfiles,
@@ -252,6 +261,42 @@ object BackupRepositoryHelper {
             restoredSubscriptions = restoredSubscriptions,
             updatedPreferences = updatedPreferences
         )
+    }
+
+    internal suspend fun reconcilePendingSettings(
+        db: LuxyVpnDatabase,
+        dataStore: SettingsDataStore,
+        applyLocale: suspend (String) -> Unit
+    ) {
+        val pending = db.pendingRestoreSettingsDao().get() ?: return
+        applyPendingSettings(db, dataStore, pending, applyLocale)
+    }
+
+    private suspend fun applyPendingSettings(
+        db: LuxyVpnDatabase,
+        dataStore: SettingsDataStore,
+        pending: PendingRestoreSettings,
+        applyLocale: suspend (String) -> Unit
+    ) {
+        try {
+            val activeId = pending.activeProfileId?.takeIf { db.serverProfileDao().exists(it) }
+            val theme = checkNotNull(ThemeCodec.decode(pending.themeJson))
+            dataStore.updateSettings { current ->
+                current.copy(
+                    selectedCountryCode = pending.selectedCountryCode,
+                    manualConfigsEnabledForConnection = pending.manualConfigsEnabledForConnection,
+                    language = pending.language,
+                    theme = theme,
+                    activeProfileId = activeId ?: current.activeProfileId
+                )
+            }
+            applyLocale(pending.language)
+            db.pendingRestoreSettingsDao().clear()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw RestoreReconciliationException(failure)
+        }
     }
 
     private suspend fun <T> captureCancellable(block: suspend () -> T): Result<T> = try {

@@ -4,6 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.ImportInput
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
+import com.example.core.SubscriptionRefreshSchedule
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
 import com.example.data.model.HealthStatus
@@ -23,9 +26,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -80,6 +86,50 @@ class ViewModelIntegrationTest {
             uuidOrPassword = "11111111-2222-3333-4444-555555555555",
             healthStatus = healthStatus.name
         )
+
+    @Test
+    fun subscriptionFormsPersistPresetsAndReturnTypedFailuresWithoutChangingTheFeed() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val viewModel = LuxyVpnViewModel(app)
+            val body = "socks://fixture.example.test:1080"
+            val url = server.url("/subscription").toString()
+            server.enqueue(MockResponse().setBody(body).setHeader("subscription-userinfo", "upload=0; download=0"))
+            val added = viewModel.importSubscriptionUrlAsync(url, "Fixture", schedule = SubscriptionRefreshSchedule.DAILY)
+            assertEquals(1, added.subscriptions)
+            val stored = repository.getAllSubscriptions().single()
+            assertEquals(24, stored.autoUpdateHours)
+            assertEquals(0L, stored.uploadBytes)
+            assertEquals(0L, stored.downloadBytes)
+            assertNull(stored.totalBytes)
+
+            val duplicate = viewModel.importSubscriptionUrlAsync("$url#duplicate")
+            assertEquals(SubscriptionInputFailure.DUPLICATE_URL, duplicate.subscriptionFailure)
+            val large = viewModel.importSubscriptionUrlAsync("https://" + "a".repeat(ImportInput.MAX_BYTES))
+            assertEquals(SubscriptionInputFailure.TOO_LARGE, large.subscriptionFailure)
+            val insecure = viewModel.saveSubscription(stored.id, "Changed", "http://example.test/feed",
+                SubscriptionRefreshSchedule.MANUAL)
+            assertEquals(SubscriptionInputFailure.HTTPS_REQUIRED, (insecure.exceptionOrNull() as SubscriptionInputException).reason)
+            val invalid = viewModel.saveSubscription(stored.id, "Changed", "example.test",
+                SubscriptionRefreshSchedule.MANUAL)
+            assertEquals(SubscriptionInputFailure.INVALID_URL, (invalid.exceptionOrNull() as SubscriptionInputException).reason)
+            assertEquals(stored, repository.getSubscription(stored.id))
+            assertEquals(1, server.requestCount)
+
+            viewModel.saveSubscription(stored.id, "Renamed", url, SubscriptionRefreshSchedule.MANUAL).getOrThrow()
+            val edited = requireNotNull(repository.getSubscription(stored.id))
+            assertEquals("Renamed", edited.name)
+            assertEquals(0, edited.autoUpdateHours)
+            assertEquals(0L, edited.downloadBytes)
+
+            server.enqueue(MockResponse().setBody(body))
+            assertEquals(1, viewModel.importDeepLinksAsync(url).subscriptions)
+            val refreshed = requireNotNull(repository.getSubscription(stored.id))
+            assertNull(refreshed.uploadBytes)
+            assertNull(refreshed.downloadBytes)
+            assertEquals(0, refreshed.autoUpdateHours)
+        }
+    }
 
     private suspend fun awaitMainUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs

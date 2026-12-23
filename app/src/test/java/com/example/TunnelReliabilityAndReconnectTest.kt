@@ -32,6 +32,7 @@ import com.example.directVerificationTransport
 import com.example.xraycore.TunnelConnectivityCheck
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
@@ -948,6 +949,52 @@ class TunnelReliabilityAndReconnectTest {
         assertNull(tm.telemetry.value.exitIp)
         assertNull(tm.telemetry.value.exitCountryCode)
         assertNotEquals(attempt, tm.currentAttemptId())
+    }
+
+    @Test
+    fun statsReadSpanningAHandoffIsDiscardedBeforeTheNextSample() = runBlocking {
+        val node = profile("handoff-traffic")
+        saveProfiles(node)
+        val staleRead = CompletableDeferred<Unit>()
+        val nextRead = CompletableDeferred<Unit>()
+        val releaseStale = CountDownLatch(1)
+        val releaseNext = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val tm = createManager(trafficStats = {
+            when (reads.incrementAndGet()) {
+                1 -> 0L to 0L
+                2 -> {
+                    staleRead.complete(Unit)
+                    check(releaseStale.await(5, TimeUnit.SECONDS))
+                    7_000L to 8_000L
+                }
+                else -> {
+                    nextRead.complete(Unit)
+                    check(releaseNext.await(5, TimeUnit.SECONDS))
+                    9_000L to 10_000L
+                }
+            }
+        })
+        tm.setDetailsExpanded(true)
+        tm.setAppForegrounded(true)
+        val attempt = connectAndVerify(tm, listOf(node))
+        try {
+            withTimeout(5_000) { staleRead.await() }
+            tm.onNetworkSnapshotForTest(NetworkSnapshot(true, "Cellular", "cellular:stats"))
+            releaseStale.countDown()
+            withTimeout(5_000) { nextRead.await() }
+            assertEquals(attempt, tm.currentAttemptId())
+            assertEquals(0L, tm.telemetry.value.rxBytes)
+            assertEquals(0L, tm.telemetry.value.txBytes)
+            releaseNext.countDown()
+            val fresh = withTimeout(5_000) { tm.telemetry.first { it.rxBytes != 0L } }
+            assertEquals(9_000L, fresh.rxBytes)
+            assertEquals(10_000L, fresh.txBytes)
+        } finally {
+            releaseStale.countDown()
+            releaseNext.countDown()
+            tm.disconnectAndAwait("handoff sampling test")
+        }
     }
 
     @Test

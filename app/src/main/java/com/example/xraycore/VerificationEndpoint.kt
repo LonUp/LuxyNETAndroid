@@ -1,5 +1,7 @@
 package com.example.xraycore
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.Closeable
@@ -20,6 +22,11 @@ import javax.net.SocketFactory
 
 /** Capabilities for a single native listener. Keep them out of logs, telemetry and preferences. */
 internal class VerificationEndpoint(val port: Int, val username: String, val password: String) {
+    private val retirement = CompletableDeferred<Unit>()
+    val retired: Deferred<Unit> get() = retirement
+
+    fun retire() { retirement.complete(Unit) }
+
     init {
         require(port in 1..65535)
         require(username.toByteArray().size in 1..255 && password.toByteArray().size in 1..255)

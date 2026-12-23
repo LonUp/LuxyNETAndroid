@@ -1,5 +1,6 @@
 package com.example.core
 
+import com.example.data.local.SubscriptionEntity
 import java.util.Locale
 
 /**
@@ -14,31 +15,37 @@ import java.util.Locale
  * emit `expire` as an ISO date; anything non-numeric is ignored rather than guessed.
  */
 data class SubscriptionUserInfo(
-    val uploadBytes: Long = 0L,
-    val downloadBytes: Long = 0L,
-    val totalBytes: Long = 0L,
-    val expireAtEpochSec: Long = 0L
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val expireAtEpochSec: Long? = null
 ) {
     data class RemainingTime(val days: Long, val hours: Int, val minutes: Int)
-    val usedBytes: Long get() = usedBytes(uploadBytes, downloadBytes)
+    val usedBytes: Long?
+        get() = if (uploadBytes == null && downloadBytes == null) null
+        else usedBytes(uploadBytes ?: 0L, downloadBytes ?: 0L)
 
-    val remainingBytes: Long
-        get() = if (totalBytes <= 0L) 0L else (totalBytes - usedBytes).coerceAtLeast(0L)
+    val hasCompleteUsage: Boolean get() = uploadBytes != null && downloadBytes != null
+    val remainingBytes: Long?
+        get() = if (!hasCompleteUsage || totalBytes == null) null
+        else (totalBytes - checkNotNull(usedBytes)).coerceAtLeast(0L)
+
+    val isExhausted: Boolean get() = hasQuota && (usedBytes ?: 0L) >= checkNotNull(totalBytes)
 
     /** 0…1, 0 when the panel reports no quota. */
     val usageFraction: Float
-        get() = if (totalBytes <= 0L) {
+        get() = if (!hasCompleteUsage || totalBytes == null || totalBytes <= 0L) {
             0f
         } else {
-            (usedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            (checkNotNull(usedBytes).toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
         }
 
-    val hasQuota: Boolean get() = totalBytes > 0L
+    val hasQuota: Boolean get() = totalBytes != null && totalBytes > 0L
 
-    val hasExpiry: Boolean get() = expireAtEpochSec > 0L
+    val hasExpiry: Boolean get() = expireAtEpochSec != null && expireAtEpochSec > 0L
 
     fun isExpired(nowEpochSec: Long = System.currentTimeMillis() / 1000L): Boolean =
-        hasExpiry && expireAtEpochSec <= nowEpochSec
+        expireAtEpochSec != null && expireAtEpochSec > 0L && expireAtEpochSec <= nowEpochSec
 
     /** Whole days until expiry, 0 when unknown or already expired. */
     fun daysLeft(nowEpochSec: Long = System.currentTimeMillis() / 1000L): Int {
@@ -57,7 +64,7 @@ data class SubscriptionUserInfo(
     }
 
     private fun secondsUntilExpiry(nowEpochSec: Long): Long {
-        if (!hasExpiry || expireAtEpochSec <= nowEpochSec) return 0L
+        if (expireAtEpochSec == null || expireAtEpochSec <= 0L || expireAtEpochSec <= nowEpochSec) return 0L
         return if (nowEpochSec < 0L && expireAtEpochSec > Long.MAX_VALUE + nowEpochSec) {
             Long.MAX_VALUE
         } else {
@@ -77,15 +84,15 @@ data class SubscriptionUserInfo(
         fun parse(header: String?): SubscriptionUserInfo? {
             val raw = header?.trim().orEmpty()
             if (raw.isEmpty()) return null
-            var upload = 0L
-            var download = 0L
-            var total = 0L
-            var expire = 0L
+            var upload: Long? = null
+            var download: Long? = null
+            var total: Long? = null
+            var expire: Long? = null
             raw.split(';').forEach { part ->
                 val eq = part.indexOf('=')
                 if (eq <= 0) return@forEach
                 val key = part.substring(0, eq).trim().lowercase(Locale.ROOT)
-                val value = part.substring(eq + 1).trim().toLongOrNull()?.coerceAtLeast(0L) ?: return@forEach
+                val value = part.substring(eq + 1).trim().toLongOrNull()?.takeIf { it >= 0L } ?: return@forEach
                 when (key) {
                     "upload" -> upload = value
                     "download" -> download = value
@@ -93,8 +100,11 @@ data class SubscriptionUserInfo(
                     "expire" -> expire = value
                 }
             }
-            if (upload == 0L && download == 0L && total == 0L && expire == 0L) return null
+            if (upload == null && download == null && total == null && expire == null) return null
             return SubscriptionUserInfo(upload, download, total, expire)
         }
     }
 }
+
+internal val SubscriptionEntity.userInfo: SubscriptionUserInfo
+    get() = SubscriptionUserInfo(uploadBytes, downloadBytes, totalBytes, expireAtEpochSec)

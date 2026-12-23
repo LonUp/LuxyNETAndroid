@@ -8,7 +8,7 @@ import java.util.Locale
  * Builds the short, non-secret identity caption shown next to a configuration's name.
  *
  * Two configurations that share a display name such as "United States" are still told apart by
- * protocol, port, and a short fingerprint prefix. The caption never carries the address, host,
+ * protocol, visible port, and a short fingerprint prefix. The caption never carries the address, host,
  * SNI, path, UUID/password, or the full fingerprint, so it is safe on screen and in screenshots.
  */
 object ConfigIdentityLabel {
@@ -16,7 +16,7 @@ object ConfigIdentityLabel {
     private const val FINGERPRINT_PREFIX_LENGTH = 4
     private const val SEPARATOR = " · "
 
-    /** Returns `PROTOCOL · PORT · FFFF`; a blank protocol and a non-positive port are omitted. */
+    /** Returns `PROTOCOL · PORT · FFFF`, omitting the port for locked profiles. */
     fun shortLabel(profile: ServerProfileEntity): String {
         val protocolTag = if (profile.protocol.isBlank()) {
             null
@@ -25,7 +25,7 @@ object ConfigIdentityLabel {
         }
         val parts = listOfNotNull(
             protocolTag,
-            profile.port.takeIf { it > 0 }?.toString(),
+            profile.port.takeIf { !profile.isLocked && it > 0 }?.toString(),
             fingerprintPrefix(profile)
         )
         return parts.joinToString(SEPARATOR)

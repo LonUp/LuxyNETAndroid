@@ -13,8 +13,11 @@ import com.example.core.ProfileHealthObservation
 import com.example.core.ProtocolGuardrails
 import com.example.core.ServerCountryResolver
 import com.example.core.SmartCleanupAnalyzer
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
 import com.example.core.SubscriptionRefreshScheduler
 import com.example.core.SubscriptionUrlPolicy
+import com.example.data.import.ImportSummary
 import com.example.data.local.DeletedProfileBackupEntity
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.NetworkStrategyEntity
@@ -36,8 +39,13 @@ import com.example.data.model.SmartCleanupItem
 import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TrashEntry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -57,8 +65,10 @@ data class ManualImportResult(
 
 class LuxyVpnRepository(
     private val db: LuxyVpnDatabase,
-    private val dataStore: SettingsDataStore
+    private val dataStore: SettingsDataStore,
+    private val applyRestoredLocale: suspend (String) -> Unit = {}
 ) {
+    private val restoreSettingsMutex = Mutex()
     val profilesFlow: Flow<List<ServerProfileEntity>> = db.serverProfileDao().observeAll()
     val subscriptionsFlow: Flow<List<SubscriptionEntity>> = db.subscriptionDao().observeAll()
     val routingRulesFlow: Flow<List<RoutingRuleEntity>> = db.routingRuleDao().observeAll()
@@ -84,10 +94,32 @@ class LuxyVpnRepository(
         .map { rows -> rows.map { it.toTrashEntry() } }
 
     suspend fun getSettings(): StabilitySettings = settingsFlow.first()
+    internal suspend fun getConnectionSettings(): StabilitySettings {
+        reconcilePendingRestore()
+        return getSettings()
+    }
+
+    internal suspend fun reconcilePendingRestore() = restoreSettingsMutex.withLock {
+        BackupRepositoryHelper.reconcilePendingSettings(db, dataStore, applyRestoredLocale)
+    }
+
+    internal suspend fun restoreBackup(
+        rawBackup: String,
+        passphrase: String,
+        countryDetector: CountryDetector
+    ): Result<BackupRestoreSummary> = withContext(Dispatchers.IO) {
+        restoreSettingsMutex.withLock {
+            BackupRepositoryHelper.restoreBackup(db, dataStore, rawBackup, passphrase, countryDetector, applyRestoredLocale)
+        }
+    }
     suspend fun getAllProfiles(): List<ServerProfileEntity> = db.serverProfileDao().getAll()
+    internal suspend fun getProfiles(ids: List<String>): List<ServerProfileEntity> =
+        ids.distinct().chunked(SQLITE_CHUNK_SIZE).flatMap { db.serverProfileDao().getByIds(it) }
+            .sortedWith(compareByDescending<ServerProfileEntity> { it.isPinned }.thenByDescending { it.createdAt })
     suspend fun getAllRoutingRules(): List<RoutingRuleEntity> = db.routingRuleDao().getAll()
     suspend fun getAllSubscriptions(): List<SubscriptionEntity> = db.subscriptionDao().getAll()
     suspend fun getSubscription(id: String): SubscriptionEntity? = db.subscriptionDao().getById(id)
+    internal suspend fun getSubscriptionAlarmStates(id: String?) = db.subscriptionDao().getAlarmStates(id)
 
     /** Opens the current Room schema for app/Always-on startup and applies Trash retention. */
     suspend fun ensureMigrated() {
@@ -107,7 +139,9 @@ class LuxyVpnRepository(
         }
     }
 
-    suspend fun saveProfile(profile: ServerProfileEntity, countryDetector: CountryDetector = CountryDetector()) {
+    suspend fun saveProfile(
+        profile: ServerProfileEntity, countryDetector: CountryDetector = CountryDetector()
+    ): Unit = withContext(Dispatchers.IO) {
         val prepared = prepareProfileForSave(profile, countryDetector)
         db.serverProfileDao().upsert(prepared)
         val settings = getSettings()
@@ -116,8 +150,10 @@ class LuxyVpnRepository(
         }
     }
 
-    suspend fun saveProfiles(profiles: List<ServerProfileEntity>, countryDetector: CountryDetector = CountryDetector()) {
-        if (profiles.isEmpty()) return
+    suspend fun saveProfiles(
+        profiles: List<ServerProfileEntity>, countryDetector: CountryDetector = CountryDetector()
+    ): Unit = withContext(Dispatchers.IO) {
+        if (profiles.isEmpty()) return@withContext
         val prepared = profiles.map { prepareProfileForSave(it, countryDetector) }
         db.withTransaction {
             prepared.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
@@ -500,16 +536,14 @@ class LuxyVpnRepository(
     suspend fun enrichCountriesWithGeoIp(
         ids: List<String>,
         countryDetector: CountryDetector
-    ): Int {
-        if (ids.isEmpty()) return 0
-        val idSet = ids.toHashSet()
-        val targets = db.serverProfileDao().getAll().filter { it.id in idSet }
+    ): Int = withContext(Dispatchers.IO) {
+        val targets = getProfiles(ids)
         val updates = targets.mapNotNull { original ->
             val detected = countryDetector.detectWithEndpointGeoIp(original)
             if (detected == original) null else original to detected
         }
-        if (updates.isEmpty()) return 0
-        return db.withTransaction {
+        if (updates.isEmpty()) return@withContext 0
+        db.withTransaction {
             val dao = db.serverProfileDao()
             var count = 0
             for ((original, detected) in updates) {
@@ -605,8 +639,59 @@ class LuxyVpnRepository(
     suspend fun saveSubscription(sub: SubscriptionEntity) {
         db.withTransaction {
             val current = getSubscription(sub.id)
-            val token = current?.takeIf { it.url == sub.url && it.createdAt == sub.createdAt }?.refreshRequestToken
-            db.subscriptionDao().upsert(sub.copy(refreshRequestToken = token))
+            val sameProvider = current?.takeIf { it.url == sub.url && it.createdAt == sub.createdAt }
+            db.subscriptionDao().upsert(sub.copy(
+                refreshRequestToken = sameProvider?.refreshRequestToken,
+                refreshRevision = sameProvider?.refreshRevision ?: (current?.refreshRevision ?: -1L) + 1L
+            ))
+        }
+    }
+
+    private class RefreshFlight(
+        val claim: SubscriptionEntity,
+        val result: Deferred<ImportSummary>,
+        var waiters: Int = 1
+    ) {
+        fun matches(current: SubscriptionEntity): Boolean =
+            claim.refreshRevision == current.refreshRevision && claim.createdAt == current.createdAt &&
+                claim.url == current.url &&
+                (current.refreshRequestToken == null || claim.refreshRequestToken == current.refreshRequestToken)
+    }
+
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshClaims = Mutex()
+    private val inFlightRefreshes = HashMap<String, RefreshFlight>()
+
+    /** A caller joins only the current claim. The last departing caller cancels an unneeded fetch. */
+    internal suspend fun refreshSubscription(
+        id: String,
+        automatic: Boolean,
+        fetch: suspend (SubscriptionEntity) -> ImportSummary
+    ): ImportSummary? {
+        val flight = refreshClaims.withLock {
+            val stored = getSubscription(id) ?: return null
+            synchronized(inFlightRefreshes) {
+                val running = inFlightRefreshes[id]
+                if (running != null && running.matches(stored) && !running.result.isCompleted) {
+                    running.waiters++
+                    return@withLock running
+                }
+            }
+            val claim = claimSubscriptionRefresh(id, automatic) ?: return null
+            val work = refreshScope.async(start = CoroutineStart.LAZY) { fetch(claim) }
+            RefreshFlight(claim, work).also {
+                synchronized(inFlightRefreshes) { inFlightRefreshes[id] = it }
+            }
+        }
+        return try {
+            flight.result.await()
+        } finally {
+            synchronized(inFlightRefreshes) {
+                if (--flight.waiters == 0) {
+                    if (inFlightRefreshes[id] === flight) inFlightRefreshes.remove(id)
+                    flight.result.cancel()
+                }
+            }
         }
     }
 
@@ -620,11 +705,6 @@ class LuxyVpnRepository(
             claimSubscriptionRefresh(subscription)
         }
 
-    internal suspend fun claimSubscriptionRefreshByUrl(normalizedUrl: String): SubscriptionEntity? =
-        db.withTransaction {
-            findSubscriptionByUrl(normalizedUrl)?.let { claimSubscriptionRefresh(it) }
-        }
-
     private suspend fun claimSubscriptionRefresh(subscription: SubscriptionEntity): SubscriptionEntity {
         val token = UUID.randomUUID().toString()
         db.subscriptionDao().claimRefresh(subscription.id, token)
@@ -632,38 +712,40 @@ class LuxyVpnRepository(
     }
 
     /** Keep identity and working nodes; a different provider must not inherit old metadata. */
-    suspend fun editSubscription(id: String, name: String, url: String) {
-        val normalized = normalizeSubscriptionUrl(url.trim())
-        require(normalized != null && name.isNotBlank()) { "Invalid subscription details" }
-        SubscriptionUrlPolicy.rejection(normalized)?.let { throw IllegalArgumentException(it) }
+    suspend fun editSubscription(id: String, name: String, url: String, autoUpdateHours: Int? = null) {
+        val normalized = SubscriptionUrlPolicy.normalizeInput(url)
+        require(name.isNotBlank()) { "Invalid subscription details" }
         db.withTransaction {
             val subscriptions = db.subscriptionDao().getAll()
             val existing = subscriptions.firstOrNull { it.id == id }
                 ?: throw IllegalArgumentException("Subscription not found")
-            require(subscriptions.none {
-                it.id != id && normalizeSubscriptionUrl(it.url) == normalized
-            }) { "Subscription URL already exists" }
-            db.subscriptionDao().upsert(if (existing.url == normalized) {
-                existing.copy(name = name.trim())
+            if (subscriptions.any { it.id != id && normalizeSubscriptionUrl(it.url) == normalized }) {
+                throw SubscriptionInputException(SubscriptionInputFailure.DUPLICATE_URL)
+            }
+            val edited = existing.copy(name = name.trim(), autoUpdateHours = autoUpdateHours ?: existing.autoUpdateHours)
+            val updated = if (existing.url == normalized) {
+                edited
             } else {
-                existing.copy(name = name.trim(), url = normalized, lastUpdatedAt = null,
-                    lastStatus = "Idle", lastError = null, uploadBytes = 0, downloadBytes = 0,
-                    totalBytes = 0, expireAtEpochSec = 0, profileTitle = null,
-                    lastRefreshFailedAt = null, refreshFailureCount = 0, refreshRequestToken = null)
-            })
+                edited.copy(url = normalized, lastUpdatedAt = null,
+                    lastStatus = "Idle", lastError = null, uploadBytes = null, downloadBytes = null,
+                    totalBytes = null, expireAtEpochSec = null, profileTitle = null,
+                    lastRefreshFailedAt = null, refreshFailureCount = 0, refreshRequestToken = null,
+                    refreshRevision = existing.refreshRevision + 1)
+            }
+            if (updated != existing) db.subscriptionDao().upsert(updated)
         }
     }
 
     suspend fun deleteSubscriptionAndNodes(subId: String) {
-        val remaining = db.withTransaction {
-            db.serverProfileDao().deleteBySubscriptionId(subId)
-            db.subscriptionDao().deleteById(subId)
-            db.serverProfileDao().getAll()
-        }
         val settings = getSettings()
-        if (settings.activeProfileId != null && remaining.none { it.id == settings.activeProfileId }) {
-            updateSettings { it.copy(activeProfileId = remaining.firstOrNull()?.id) }
+        refreshClaims.withLock {
+            db.withTransaction {
+                db.serverProfileDao().deleteBySubscriptionId(subId)
+                db.subscriptionDao().deleteById(subId)
+            }
+            synchronized(inFlightRefreshes) { inFlightRefreshes.remove(subId) }
         }
+        if (settings.activeProfileId != null) reconcileActiveProfile(settings, preferredId = null)
     }
 
     internal suspend fun recordSubscriptionRefreshFailure(subscription: SubscriptionEntity) {
@@ -693,9 +775,10 @@ class LuxyVpnRepository(
             val storedSubscription = subscriptionDao.getById(subscription.id)
             val current = if (isNew) {
                 val normalizedUrl = normalizeSubscriptionUrl(subscription.url)
-                if (storedSubscription != null || (normalizedUrl != null && findSubscriptionByUrl(normalizedUrl) != null)) {
-                    return@withTransaction null
+                if (normalizedUrl != null && findSubscriptionIdByUrl(normalizedUrl) != null) {
+                    throw SubscriptionInputException(SubscriptionInputFailure.DUPLICATE_URL)
                 }
+                if (storedSubscription != null) return@withTransaction null
                 subscription
             } else {
                 if (storedSubscription == null || storedSubscription.url != subscription.url ||
@@ -782,13 +865,17 @@ class LuxyVpnRepository(
                 )
             }
 
-            db.serverProfileDao().deleteBySubscriptionId(subscription.id)
-            (preserved + mergedNodes).chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
-                db.serverProfileDao().upsertAll(chunk)
+            val dao = db.serverProfileDao()
+            val mergedIds = mergedNodes.mapTo(HashSet(mergedNodes.size)) { it.id }
+            val removedIds = existing.filter { it.id !in mergedIds && it.id !in preservedIds }.map { it.id }
+            removedIds.chunked(SQLITE_CHUNK_SIZE).forEach { dao.deleteByIds(it) }
+            val existingById = existing.associateBy { it.id }
+            mergedNodes.filter { existingById[it.id] != it }.chunked(SQLITE_CHUNK_SIZE).forEach { chunk ->
+                dao.upsertAll(chunk)
             }
             subscriptionDao.upsert(
                 current.copy(
-                    nodeCount = mergedNodes.size,
+                    nodeCount = mergedNodes.size + preserved.count { it.sourceType == SourceType.SUBSCRIPTION.name },
                     lastUpdatedAt = subscription.lastUpdatedAt,
                     lastStatus = subscription.lastStatus,
                     lastError = subscription.lastError,
@@ -803,22 +890,28 @@ class LuxyVpnRepository(
                     refreshRequestToken = null
                 )
             )
-            syncSubscriptionNodeCounts(setOf(subscription.id))
             mergedNodes.firstOrNull()?.id to mergedNodes.size
         } ?: return null
-        val current = db.serverProfileDao().getAll()
-        if (settings.activeProfileId == null || current.none { it.id == settings.activeProfileId }) {
-            val availableMergedId = firstMergedId?.takeIf { id -> current.any { it.id == id } }
-            setActiveProfile(availableMergedId ?: current.firstOrNull()?.id)
-        }
+        reconcileActiveProfile(settings, firstMergedId)
         return mergedNodeCount
+    }
+
+    private suspend fun reconcileActiveProfile(expected: StabilitySettings, preferredId: String?) {
+        db.withTransaction {
+            val dao = db.serverProfileDao()
+            if (expected.activeProfileId?.let { dao.exists(it) } == true) return@withTransaction
+            val replacement = preferredId?.takeIf { dao.exists(it) } ?: dao.firstId()
+            if (expected.activeProfileId != replacement) {
+                dataStore.replaceActiveProfileIfUnchanged(expected, replacement)
+            }
+        }
     }
 
     private fun normalizeSubscriptionUrl(url: String): String? =
         url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()?.toString()
 
-    private suspend fun findSubscriptionByUrl(normalizedUrl: String): SubscriptionEntity? =
-        getAllSubscriptions().firstOrNull { normalizeSubscriptionUrl(it.url) == normalizedUrl }
+    internal suspend fun findSubscriptionIdByUrl(normalizedUrl: String): String? =
+        db.subscriptionDao().getUrls().firstOrNull { normalizeSubscriptionUrl(it.url) == normalizedUrl }?.id
 
     suspend fun saveRoutingRule(rule: RoutingRuleEntity) {
         db.routingRuleDao().upsert(rule)

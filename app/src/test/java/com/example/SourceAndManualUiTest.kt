@@ -129,7 +129,7 @@ class SourceAndManualUiTest {
                     snackbar = remember { SnackbarHostState() },
                     onHome = {},
                     onRefresh = {},
-                    onSave = { _, _, _ -> },
+                    onSave = { _, _, _, _ -> Result.success(Unit) },
                     onDelete = {},
                     standaloneServerCount = 4,
                     manualConfigsEnabled = true,
@@ -344,6 +344,23 @@ class SourceAndManualUiTest {
         compose.onAllNodesWithText("ping", substring = true).assertCountEquals(0)
     }
 
+    @Test
+    fun lockedManualPreviewDoesNotExposeTheEndpoint() {
+        val locked = sampleManualProfiles().first().copy(
+            name = "Locked configuration", address = "private-endpoint.example.test",
+            port = 43781, isLocked = true, exitIp = null
+        )
+        renderOverlay(
+            profiles = listOf(locked), counts = ManualConfigCounts(total = 1)
+        )
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Locked configuration").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Locked configuration").performClick()
+        compose.onNodeWithText("Locked Vault Endpoint", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText(locked.address, substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText(locked.port.toString(), substring = true).assertCountEquals(0)
+    }
     @Test
     fun preferredFilterAndStarToggleKeepPinnedConfigurations() {
         var toggled: Pair<String, Boolean>? = null

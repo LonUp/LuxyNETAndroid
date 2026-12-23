@@ -2,11 +2,9 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
-import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -25,16 +23,20 @@ import com.example.data.model.StabilitySettings
 import com.example.data.model.ThemeCodec
 import com.example.data.model.ThemeConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 
-private val Context.luxyDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "luxyvpn_settings",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
-)
+// A missing file is a fresh install. A corrupt file must not erase the selected country.
+private val Context.luxyDataStore: DataStore<Preferences> by preferencesDataStore(name = "luxyvpn_settings")
 
-class SettingsDataStore(private val context: Context) {
+internal class SettingsUnavailableException(cause: Throwable? = null) :
+    IOException("Could not read settings", cause)
+
+class SettingsDataStore internal constructor(private val dataStore: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.applicationContext.luxyDataStore)
 
     private object Keys {
         val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
@@ -134,11 +136,17 @@ class SettingsDataStore(private val context: Context) {
         val DISMISSED_CLEANUP_KEYS = stringSetPreferencesKey("dismissed_cleanup_keys")
     }
 
-    val settingsFlow: Flow<StabilitySettings> = context.luxyDataStore.data.map { prefs ->
+    val settingsFlow: Flow<StabilitySettings> = dataStore.data.map(::decode).catch { failure ->
+        throw if (failure is SettingsUnavailableException) failure else SettingsUnavailableException(failure)
+    }
+
+    private fun decode(prefs: Preferences): StabilitySettings {
         val def = StabilitySettings()
-        StabilitySettings(
+        return StabilitySettings(
             activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID],
-            selectedCountryCode = ServerCountryResolver.normalizeCode(prefs[Keys.SELECTED_COUNTRY_CODE]),
+            selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE]?.let {
+                ServerCountryResolver.normalizeCode(it) ?: throw SettingsUnavailableException()
+            },
             theme = ThemeCodec.decode(prefs[Keys.THEME_CONFIG]) ?: ThemeConfig(),
             language = prefs[Keys.LANGUAGE] ?: def.language,
             routingMode = RoutingMode.parse(prefs[Keys.ROUTING_MODE]),
@@ -229,115 +237,17 @@ class SettingsDataStore(private val context: Context) {
             countryPolicies = parseCountryPolicies(prefs[Keys.COUNTRY_POLICIES_JSON]),
             geoDbVersion = prefs[Keys.GEO_DB_VERSION] ?: def.geoDbVersion,
             geoDbLastUpdatedAt = prefs[Keys.GEO_DB_LAST_UPDATED_AT],
+            experimentalModeEnabled = prefs[Keys.EXPERIMENTAL_MODE_ENABLED] ?: def.experimentalModeEnabled,
             manualConfigsEnabledForConnection = prefs[Keys.MANUAL_CONFIGS_ENABLED_FOR_CONNECTION] ?: def.manualConfigsEnabledForConnection,
             dismissedCleanupKeys = prefs[Keys.DISMISSED_CLEANUP_KEYS] ?: def.dismissedCleanupKeys
         )
     }
 
     suspend fun updateSettings(transform: (StabilitySettings) -> StabilitySettings) {
-        val currentPrefs = context.luxyDataStore
-        var updatedSnapshot = StabilitySettings()
-        val def = StabilitySettings()
-        currentPrefs.edit { prefs ->
-            val current = StabilitySettings(
-                activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID],
-                selectedCountryCode = ServerCountryResolver.normalizeCode(prefs[Keys.SELECTED_COUNTRY_CODE]),
-                theme = ThemeCodec.decode(prefs[Keys.THEME_CONFIG]) ?: ThemeConfig(),
-                language = prefs[Keys.LANGUAGE] ?: "fa",
-                routingMode = RoutingMode.parse(prefs[Keys.ROUTING_MODE]),
-                autoConnectOnLaunch = prefs[Keys.AUTO_CONNECT_ON_LAUNCH] ?: false,
-                autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
-                smartFailover = prefs[Keys.SMART_FAILOVER] ?: true,
-                probeIntervalSec = prefs[Keys.PROBE_INTERVAL_SEC] ?: 15,
-                muxEnabled = prefs[Keys.MUX_ENABLED] ?: true,
-                muxConcurrency = prefs[Keys.MUX_CONCURRENCY] ?: 8,
-                tlsFragmentEnabled = prefs[Keys.TLS_FRAGMENT_ENABLED] ?: false,
-                tcpFastOpen = prefs[Keys.TCP_FAST_OPEN] ?: false,
-                primaryDns = prefs[Keys.PRIMARY_DNS] ?: "1.1.1.1",
-                fallbackDns = prefs[Keys.FALLBACK_DNS] ?: "9.9.9.9",
-                dohEnabled = prefs[Keys.DOH_ENABLED] ?: true,
-                mtu = prefs[Keys.MTU] ?: 1400,
-                antiCensorshipPreset = AntiCensorshipPreset.parse(prefs[Keys.ANTI_CENSORSHIP_PRESET]),
-                fragmentPackets = prefs[Keys.FRAGMENT_PACKETS] ?: "tlshello",
-                fragmentLength = prefs[Keys.FRAGMENT_LENGTH] ?: "10-20",
-                fragmentInterval = prefs[Keys.FRAGMENT_INTERVAL] ?: "10-20",
-                fragmentHost = prefs[Keys.FRAGMENT_HOST] ?: "",
-                fragmentMaxSplit = prefs[Keys.FRAGMENT_MAX_SPLIT] ?: "32-64",
-                noiseEnabled = prefs[Keys.NOISE_ENABLED] ?: false,
-                noiseType = prefs[Keys.NOISE_TYPE] ?: "rand",
-                noisePacketSize = prefs[Keys.NOISE_PACKET_SIZE] ?: "10-20",
-                noiseDelayMs = prefs[Keys.NOISE_DELAY_MS] ?: "10-20",
-                noiseApplyTo = prefs[Keys.NOISE_APPLY_TO] ?: "ip",
-                utlsFingerprint = prefs[Keys.UTLS_FINGERPRINT] ?: "randomized",
-                fakeDnsEnabled = prefs[Keys.FAKE_DNS_ENABLED] ?: true,
-                sniffingEnabled = prefs[Keys.SNIFFING_ENABLED] ?: true,
-                blockQuicUdp = prefs[Keys.BLOCK_QUIC_UDP] ?: true,
-                xhttpMode = prefs[Keys.XHTTP_MODE] ?: "auto",
-                xhttpPaddingBytes = prefs[Keys.XHTTP_PADDING_BYTES] ?: "100-1000",
-                dohServerUrl = prefs[Keys.DOH_SERVER_URL] ?: "https://cloudflare-dns.com/dns-query",
-                domainStrategy = prefs[Keys.DOMAIN_STRATEGY] ?: "IPIfNonMatch",
-                cipherSuites = prefs[Keys.CIPHER_SUITES] ?: "",
-                finalMaskType = prefs[Keys.FINAL_MASK_TYPE] ?: "none",
-                echEnabled = prefs[Keys.ECH_ENABLED] ?: false,
-                echConfigList = prefs[Keys.ECH_CONFIG_LIST] ?: "",
-                echForceQuery = prefs[Keys.ECH_FORCE_QUERY] ?: "half",
-                happyEyeballsEnabled = prefs[Keys.HAPPY_EYEBALLS_ENABLED] ?: true,
-                happyEyeballsTryDelayMs = prefs[Keys.HAPPY_EYEBALLS_DELAY_MS] ?: 250,
-                allowUnencryptedVless = prefs[Keys.ALLOW_UNENCRYPTED_VLESS] ?: false,
-                subscriptionTopNLimit = prefs[Keys.SUBSCRIPTION_TOP_N] ?: 50,
-                warpEndpoint = prefs[Keys.WARP_ENDPOINT] ?: "162.159.192.1:2408",
-                warpPrivateKey = prefs[Keys.WARP_PRIVATE_KEY] ?: "",
-                warpPublicKey = prefs[Keys.WARP_PUBLIC_KEY] ?: "",
-                warpReserved = prefs[Keys.WARP_RESERVED] ?: "0,0,0",
-                warpLocalAddress = prefs[Keys.WARP_LOCAL_ADDRESS] ?: "172.16.0.2/32",
-                awgJc = prefs[Keys.AWG_JC] ?: 4,
-                awgJmin = prefs[Keys.AWG_JMIN] ?: 40,
-                awgJmax = prefs[Keys.AWG_JMAX] ?: 70,
-                awgS1 = prefs[Keys.AWG_S1] ?: 0,
-                awgS2 = prefs[Keys.AWG_S2] ?: 0,
-                awgH1 = prefs[Keys.AWG_H1] ?: 1,
-                awgH2 = prefs[Keys.AWG_H2] ?: 2,
-                awgH3 = prefs[Keys.AWG_H3] ?: 3,
-                awgH4 = prefs[Keys.AWG_H4] ?: 4,
-                warpNoisePreset = prefs[Keys.WARP_NOISE_PRESET] ?: "quic",
-                chainingMode = ChainingMode.parse(prefs[Keys.CHAINING_MODE]),
-                relayNodeId = prefs[Keys.RELAY_NODE_ID],
-                mixedCaseSni = prefs[Keys.MIXED_CASE_SNI] ?: false,
-                tlsPaddingEnabled = prefs[Keys.TLS_PADDING_ENABLED] ?: false,
-                realityFragmentEnabled = prefs[Keys.REALITY_FRAGMENT_ENABLED] ?: false,
-                finalMaskFamily = prefs[Keys.FINAL_MASK_FAMILY] ?: "tcp",
-                tcpHandshakeTimeoutMs = prefs[Keys.TCP_HANDSHAKE_TIMEOUT_MS] ?: 4000,
-                tlsHandshakeTimeoutMs = prefs[Keys.TLS_HANDSHAKE_TIMEOUT_MS] ?: 4000,
-                dnsPoolStrategy = DnsPoolStrategy.parse(prefs[Keys.DNS_POOL_STRATEGY]),
-                dnsIntegrityFilterEnabled = prefs[Keys.DNS_INTEGRITY_FILTER] ?: true,
-                dnsDotServer = prefs[Keys.DNS_DOT_SERVER] ?: "1.1.1.1:853",
-                dnsTcpEnabled = prefs[Keys.DNS_TCP_ENABLED] ?: true,
-                dnsDotEnabled = prefs[Keys.DNS_DOT_ENABLED] ?: true,
-                dnsUdpEnabled = prefs[Keys.DNS_UDP_ENABLED] ?: true,
-                appSplitTunnelMode = AppSplitTunnelMode.parse(prefs[Keys.APP_SPLIT_TUNNEL_MODE]),
-                splitTunnelPackages = prefs[Keys.SPLIT_TUNNEL_PACKAGES] ?: "",
-                strictUidIsolationEnabled = prefs[Keys.STRICT_UID_ISOLATION] ?: true,
-                flagSecureEnabled = prefs[Keys.FLAG_SECURE_ENABLED] ?: false,
-                excludeFromRecents = prefs[Keys.EXCLUDE_FROM_RECENTS] ?: false,
-                appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
-                subscriptionUserAgent = prefs[Keys.SUBSCRIPTION_USER_AGENT] ?: "LuxyVPN/3.0",
-                adaptiveFallbackEnabled = prefs[Keys.ADAPTIVE_FALLBACK_ENABLED] ?: true,
-                failClosedEch = prefs[Keys.FAIL_CLOSED_ECH] ?: false,
-                stallThresholdSec = prefs[Keys.STALL_THRESHOLD_SEC] ?: 8,
-                domesticBypassEnabled = prefs[Keys.DOMESTIC_BYPASS_ENABLED] ?: false,
-                domesticCountryCode = prefs[Keys.DOMESTIC_COUNTRY_CODE] ?: "IR",
-                blockAdsEnabled = prefs[Keys.BLOCK_ADS_ENABLED] ?: false,
-                blockPornEnabled = prefs[Keys.BLOCK_PORN_ENABLED] ?: false,
-                socialPolicies = parseSocialPolicies(prefs[Keys.SOCIAL_POLICIES_JSON], StabilitySettings().socialPolicies),
-                countryPolicies = parseCountryPolicies(prefs[Keys.COUNTRY_POLICIES_JSON]),
-                geoDbVersion = prefs[Keys.GEO_DB_VERSION] ?: "2026.11-built-in",
-                geoDbLastUpdatedAt = prefs[Keys.GEO_DB_LAST_UPDATED_AT],
-                experimentalModeEnabled = prefs[Keys.EXPERIMENTAL_MODE_ENABLED] ?: false,
-                manualConfigsEnabledForConnection = prefs[Keys.MANUAL_CONFIGS_ENABLED_FOR_CONNECTION] ?: true,
-                dismissedCleanupKeys = prefs[Keys.DISMISSED_CLEANUP_KEYS] ?: def.dismissedCleanupKeys
-            )
+        dataStore.edit { prefs ->
+            val current = decode(prefs)
             val next = transform(current)
-            updatedSnapshot = next
+            if (next == current) return@edit
 
             if (next.activeProfileId != null) prefs[Keys.ACTIVE_PROFILE_ID] = next.activeProfileId else prefs.remove(Keys.ACTIVE_PROFILE_ID)
             val normalizedCountry = ServerCountryResolver.normalizeCode(next.selectedCountryCode)
@@ -440,7 +350,14 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.DISMISSED_CLEANUP_KEYS] = next.dismissedCleanupKeys
             prefs[Keys.MANUAL_CONFIGS_ENABLED_FOR_CONNECTION] = next.manualConfigsEnabledForConnection
         }
-        updatedSnapshot
+    }
+
+    internal suspend fun replaceActiveProfileIfUnchanged(expected: StabilitySettings, replacement: String?) {
+        updateSettings { current ->
+            if (current.activeProfileId == expected.activeProfileId &&
+                current.selectedCountryCode == expected.selectedCountryCode
+            ) current.copy(activeProfileId = replacement) else current
+        }
     }
 
     private fun parseSocialPolicies(

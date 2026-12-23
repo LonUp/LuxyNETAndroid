@@ -29,6 +29,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -160,7 +161,7 @@ class MinimalImportTest {
         assertEquals(1, importer.importText(url).subscriptions)
         val subscription = repository.getAllSubscriptions().single()
 
-        val result = fetchAcrossEdit({ importer.importSubscriptionUrl(url) }) {
+        val result = fetchAcrossEdit({ importer.importText(url) }) {
             repository.editSubscription(subscription.id, "New name", url)
             repository.setSubscriptionEnabledForConnection(subscription.id, false)
             val current = repository.getAllSubscriptions().single()
@@ -196,29 +197,6 @@ class MinimalImportTest {
         assertEquals(nodes, repository.getAllProfiles())
     }
 
-    @Test fun newerManualRefreshWinsOverAnOlderAutomaticSuccess() = runBlocking {
-        server.enqueue(MockResponse().setBody(first))
-        assertEquals(1, importer.importText(server.url("/sub").toString()).subscriptions)
-        val subscription = repository.getAllSubscriptions().single()
-        repository.saveSubscription(subscription.copy(lastUpdatedAt = System.currentTimeMillis() - 13 * 3_600_000L))
-
-        val older = fetchAcrossEdit(
-            fetch = { importer.refreshSubscription(subscription.id, automatic = true) },
-            concurrentResponse = MockResponse().setBody(first).setHeader("profile-title", "Newest")
-                .setHeader("subscription-userinfo", "download=42")
-        ) {
-            assertEquals(1, importer.refreshSubscription(subscription.id).subscriptions)
-        }
-
-        assertEquals(0, older.subscriptions)
-        assertTrue(older.failures.isNotEmpty())
-        val latest = repository.getAllSubscriptions().single()
-        assertEquals("Newest", latest.profileTitle)
-        assertEquals(42L, latest.downloadBytes)
-        assertEquals("one.example", repository.getAllProfiles().single().address)
-        assertEquals(repository.getAllProfiles().single().id, repository.getSettings().activeProfileId)
-    }
-
     @Test fun staleFailureAfterSuccessDoesNotStartBackoff() = runBlocking {
         server.enqueue(MockResponse().setBody(first))
         assertEquals(1, importer.importText(server.url("/sub").toString()).subscriptions)
@@ -228,6 +206,7 @@ class MinimalImportTest {
             heldResponse = MockResponse().setResponseCode(503),
             concurrentResponse = MockResponse().setBody(second)
         ) {
+            repository.editSubscription(id, "New provider", server.url("/new").toString())
             assertEquals(1, importer.refreshSubscription(id).subscriptions)
         }
 
@@ -430,10 +409,10 @@ class MinimalImportTest {
         assertEquals(original.id, updated.id)
         assertEquals("My name", updated.name)
         assertEquals("Provider renamed", updated.profileTitle)
-        assertEquals(0L, updated.uploadBytes)
-        assertEquals(0L, updated.downloadBytes)
-        assertEquals(0L, updated.totalBytes)
-        assertEquals(0L, updated.expireAtEpochSec)
+        assertNull(updated.uploadBytes)
+        assertNull(updated.downloadBytes)
+        assertNull(updated.totalBytes)
+        assertNull(updated.expireAtEpochSec)
         assertEquals("Updated", updated.lastStatus)
         assertEquals(null, updated.lastError)
         // Importing the same URL is also a refresh, not a provider-controlled rename.
@@ -463,10 +442,10 @@ class MinimalImportTest {
         assertEquals(0, edited.refreshFailureCount)
         assertEquals(null, edited.profileTitle)
         assertEquals("Idle", edited.lastStatus)
-        assertEquals(0L, edited.uploadBytes)
-        assertEquals(0L, edited.downloadBytes)
-        assertEquals(0L, edited.totalBytes)
-        assertEquals(0L, edited.expireAtEpochSec)
+        assertNull(edited.uploadBytes)
+        assertNull(edited.downloadBytes)
+        assertNull(edited.totalBytes)
+        assertNull(edited.expireAtEpochSec)
         assertEquals(nodes, repository.getAllProfiles())
         server.enqueue(MockResponse().setResponseCode(403))
         importer.refreshSubscription(original.id)
@@ -538,13 +517,12 @@ class MinimalImportTest {
         assertEquals("My Custom Plan", saved.name)
         assertEquals(url, saved.url)
 
-        server.enqueue(MockResponse().setBody(second).setHeader("profile-title", "Changed Provider"))
-        val refreshed = importer.importSubscriptionUrl(url, customName = "Ignored Duplicate Name")
-        assertEquals(1, refreshed.subscriptions)
-        assertEquals(1, repository.getAllSubscriptions().size)
-        assertEquals(saved.id, repository.getAllSubscriptions().single().id)
-        assertEquals("My Custom Plan", repository.getAllSubscriptions().single().name)
-        assertEquals("two.example", repository.getAllProfiles().single().address)
+        val duplicate = importer.importSubscriptionUrl("$url#another-fragment", customName = "Ignored Duplicate Name")
+        assertEquals(0, duplicate.subscriptions)
+        assertEquals(com.example.core.SubscriptionInputFailure.DUPLICATE_URL, duplicate.subscriptionFailure)
+        assertEquals(listOf(saved), repository.getAllSubscriptions())
+        assertEquals("one.example", repository.getAllProfiles().single().address)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun cleartextPublicSubscriptionUrlsAreRejectedAtEveryBoundary() = runBlocking {

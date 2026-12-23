@@ -3,7 +3,11 @@ package com.example.data.import
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.CountryDetector
+import com.example.core.SubscriptionFetchResult
 import com.example.core.SubscriptionFetcher
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
+import com.example.core.SubscriptionRefreshSchedule
 import com.example.core.SubscriptionUrlPolicy
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
@@ -13,23 +17,30 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Finishes network fetches and persistence before reporting any successful import. */
-class ProfileImporter(
+class ProfileImporter internal constructor(
     private val repository: LuxyVpnRepository,
-    private val countryDetector: CountryDetector = CountryDetector()
+    private val countryDetector: CountryDetector,
+    private val fetch: suspend (SubscriptionEntity, String) -> SubscriptionFetchResult
 ) {
+    constructor(repository: LuxyVpnRepository, countryDetector: CountryDetector = CountryDetector()) :
+        this(repository, countryDetector, { sub, group ->
+            SubscriptionFetcher.fetchSubscription(sub.url, sub.id, group)
+        })
+
     suspend fun importText(rawInput: String, groupName: String = "Imported"): ImportSummary = withContext(Dispatchers.IO) {
-        val results = LinkImporter.handleMany(rawInput, groupName)
+        val jobContext = currentCoroutineContext()
+        val results = LinkImporter.handleMany(rawInput, groupName, jobContext::ensureActive)
         if (results.isEmpty()) return@withContext ImportSummary(failures = listOf("Nothing to import"))
         var profiles = 0
         var duplicates = 0
         var invalid = 0
         var subscriptions = 0
+        var subscriptionFailure: SubscriptionInputFailure? = null
         val failures = mutableListOf<String>()
         val notes = mutableListOf<String>()
-        val fetchedUrls = mutableSetOf<String>()
         val pendingManualNodes = mutableListOf<ServerProfileEntity>()
         for (result in results) {
             currentCoroutineContext().ensureActive()
@@ -37,6 +48,7 @@ class ProfileImporter(
                 when (result) {
                     is LinkImporter.Result.Unsupported -> {
                         failures += result.reason
+                        subscriptionFailure = subscriptionFailure ?: result.subscriptionFailure
                         invalid++
                     }
                     is LinkImporter.Result.Nodes -> {
@@ -52,16 +64,14 @@ class ProfileImporter(
                         pendingManualNodes += accepted
                     }
                     is LinkImporter.Result.Subscription -> {
-                        val url = result.url.toHttpUrlOrNull()!!.newBuilder().fragment(null).build().toString()
-                        if (!fetchedUrls.add(url)) continue
-                        val existing = repository.claimSubscriptionRefreshByUrl(url)
-                        val subscription = existing ?: SubscriptionEntity(
-                            name = result.name.ifBlank { "Subscription" }, url = url
-                        )
-                        val summary = fetchAndReplace(
-                            subscription, groupName, isNew = existing == null, useProviderName = existing == null
-                        )
+                        // Process one feed at a time; the parser has already bounded the total.
+                        val url = SubscriptionUrlPolicy.normalizeInput(result.url)
+                        val existing = repository.findSubscriptionIdByUrl(url)
+                        val summary = if (existing != null) {
+                            refreshSubscription(existing, groupName = groupName)
+                        } else addSubscription(url, result.name, groupName, SubscriptionRefreshSchedule.DEFAULT)
                         failures += summary.failures
+                        subscriptionFailure = subscriptionFailure ?: summary.subscriptionFailure
                         notes += summary.notes
                         profiles += summary.profiles
                         duplicates += summary.duplicates
@@ -71,6 +81,10 @@ class ProfileImporter(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (failure: SubscriptionInputException) {
+                failures += failure.reason.message
+                subscriptionFailure = subscriptionFailure ?: failure.reason
+                invalid++
             } catch (_: Exception) {
                 failures += "Imported configuration could not be saved"
             }
@@ -88,71 +102,81 @@ class ProfileImporter(
             invalid = invalid,
             subscriptions = subscriptions,
             failures = failures,
-            notes = notes.distinct()
+            notes = notes.distinct(),
+            subscriptionFailure = subscriptionFailure
         )
     }
 
-    suspend fun refreshSubscription(id: String, automatic: Boolean = false): ImportSummary =
-        withContext(Dispatchers.IO) {
-            val subscription = repository.claimSubscriptionRefresh(id, automatic)
-                ?: return@withContext ImportSummary(failures = listOf("Could not update subscription"))
-            fetchAndReplace(subscription, "Imported", isNew = false, useProviderName = false)
+    suspend fun refreshSubscription(
+        id: String,
+        automatic: Boolean = false,
+        canFetch: () -> Boolean = { true },
+        groupName: String = "Imported"
+    ): ImportSummary = repository.refreshSubscription(id, automatic) fetching@{ subscription ->
+        if (!canFetch()) {
+            repository.recordSubscriptionRefreshFailure(subscription)
+            return@fetching ImportSummary(failures = listOf("No validated network for subscription refresh"))
         }
+        fetchAndReplace(subscription, groupName, isNew = false, useProviderName = false, automatic = automatic)
+    } ?: ImportSummary(failures = listOf("Could not update subscription"))
 
     suspend fun importSubscriptionUrl(
         rawUrl: String,
         customName: String = "",
-        groupName: String = "Imported"
+        groupName: String = "Imported",
+        schedule: SubscriptionRefreshSchedule = SubscriptionRefreshSchedule.DEFAULT
     ): ImportSummary = withContext(Dispatchers.IO) {
-        val trimmed = rawUrl.trim()
-        if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) {
-            return@withContext ImportSummary(failures = listOf("Invalid HTTP(S) subscription URL"))
+        try {
+            val url = SubscriptionUrlPolicy.normalizeInput(rawUrl)
+            if (repository.findSubscriptionIdByUrl(url) != null) {
+                return@withContext inputFailure(SubscriptionInputFailure.DUPLICATE_URL)
+            }
+            addSubscription(url, customName, groupName, schedule)
+        } catch (failure: SubscriptionInputException) {
+            inputFailure(failure.reason)
         }
-        SubscriptionUrlPolicy.rejection(trimmed)?.let { reason ->
-            return@withContext ImportSummary(failures = listOf(reason))
-        }
-        val parsed = trimmed.toHttpUrlOrNull()
-            ?: return@withContext ImportSummary(failures = listOf("Invalid HTTP(S) subscription URL"))
-        val normalizedUrl = parsed.newBuilder().fragment(null).build().toString()
-        val existing = repository.claimSubscriptionRefreshByUrl(normalizedUrl)
-        val cleanName = customName.trim()
-        val subscription = existing ?: SubscriptionEntity(
-            name = cleanName.ifBlank { "Subscription" },
-            url = normalizedUrl
-        )
-        val useProviderName = existing == null && cleanName.isBlank()
-        fetchAndReplace(subscription, groupName, isNew = existing == null, useProviderName = useProviderName)
     }
+
+    private suspend fun addSubscription(
+        url: String, customName: String, groupName: String, schedule: SubscriptionRefreshSchedule
+    ): ImportSummary {
+        val cleanName = customName.trim()
+        val subscription = SubscriptionEntity(
+            name = cleanName.ifBlank { "Subscription" },
+            url = url,
+            autoUpdateHours = schedule.hours
+        )
+        return fetchAndReplace(subscription, groupName, isNew = true, useProviderName = cleanName.isBlank())
+    }
+
+    private fun inputFailure(reason: SubscriptionInputFailure, invalid: Int = 0): ImportSummary =
+        ImportSummary(invalid = invalid, failures = listOf(reason.message), subscriptionFailure = reason)
 
     private suspend fun fetchAndReplace(
         subscription: SubscriptionEntity,
         groupName: String,
         isNew: Boolean,
-        useProviderName: Boolean
+        useProviderName: Boolean,
+        automatic: Boolean = false
     ): ImportSummary {
         try {
-            val fetched = SubscriptionFetcher.fetchSubscription(subscription.url, subscription.id, groupName)
+            val fetched = if (automatic) {
+                withTimeoutOrNull(6_000L) { fetch(subscription, groupName) } ?: SubscriptionFetchResult(false)
+            } else fetch(subscription, groupName)
             val accepted = fetched.report.nodes.filter(ClientPolicy::isSupported)
             val rejectedCount = fetched.report.nodes.size - accepted.size
             val invalidCount = fetched.report.failures.size + rejectedCount
             if (!fetched.success || accepted.isEmpty()) {
                 if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
-                // Policy rejections name the fix (use HTTPS); everything else stays generic
-                // so the user never sees raw transport errors.
-                val failure = if (fetched.error?.startsWith("Subscription URL must use") == true) {
-                    fetched.error
-                } else if (fetched.error == com.example.core.ImportInput.TOO_LARGE) {
-                    com.example.core.ImportInput.TOO_LARGE
-                } else {
-                    "Could not update subscription"
-                }
-                return ImportSummary(invalid = invalidCount, failures = listOf(failure))
+                return fetched.inputFailure?.let { inputFailure(it, invalidCount) }
+                    ?: ImportSummary(invalid = invalidCount, failures = listOf("Could not update subscription"))
             }
             currentCoroutineContext().ensureActive()
             val seenFingerprints = HashSet<String>(accepted.size)
             val deduped = ArrayList<ServerProfileEntity>(accepted.size)
             var duplicateCount = 0
             for (node in accepted) {
+                currentCoroutineContext().ensureActive()
                 val fp = ConfigFingerprint.compute(node)
                 if (seenFingerprints.add(fp)) {
                     deduped += node.copy(canonicalFingerprint = fp)
@@ -167,10 +191,10 @@ class ProfileImporter(
                     lastUpdatedAt = System.currentTimeMillis(),
                     lastStatus = "Updated",
                     lastError = null,
-                    uploadBytes = quota?.uploadBytes ?: 0L,
-                    downloadBytes = quota?.downloadBytes ?: 0L,
-                    totalBytes = quota?.totalBytes ?: 0L,
-                    expireAtEpochSec = quota?.expireAtEpochSec ?: 0L,
+                    uploadBytes = quota?.uploadBytes,
+                    downloadBytes = quota?.downloadBytes,
+                    totalBytes = quota?.totalBytes,
+                    expireAtEpochSec = quota?.expireAtEpochSec,
                     profileTitle = fetched.profileTitle
                 ),
                 deduped,
@@ -187,6 +211,8 @@ class ProfileImporter(
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: SubscriptionInputException) {
+            return inputFailure(failure.reason)
         } catch (_: Exception) {
             if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
             return ImportSummary(failures = listOf("Could not update subscription"))

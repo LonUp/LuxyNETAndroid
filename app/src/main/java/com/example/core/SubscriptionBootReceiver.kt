@@ -3,35 +3,24 @@ package com.example.core
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.example.data.local.LuxyVpnDatabase
-import com.example.data.local.SettingsDataStore
-import com.example.data.repository.LuxyVpnRepository
+import com.example.LuxyVpnApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Re-arms autoUpdateHours refresh alarms after a reboot (alarms do not survive one). */
 class SubscriptionBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        val appContext = context.applicationContext
+        val app = context.applicationContext as LuxyVpnApplication
         val result = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val repository = if (appContext is com.example.LuxyVpnApplication) {
-                    appContext.repository
-                } else {
-                    LuxyVpnRepository(
-                        LuxyVpnDatabase.getInstance(appContext),
-                        SettingsDataStore(appContext)
-                    )
+                withTimeoutOrNull(8_000L) {
+                    SubscriptionRefreshScheduler.reconcile(app, app.repository)
                 }
-                SubscriptionRefreshScheduler.scheduleAll(
-                    appContext,
-                    repository.getAllSubscriptions(),
-                    System.currentTimeMillis()
-                )
             } catch (_: Exception) {
                 // The next app start reschedules anyway.
             } finally {

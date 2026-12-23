@@ -9,6 +9,14 @@ import android.net.NetworkCapabilities
  * switches between Wi-Fi, cellular, or different network interfaces.
  */
 object NetworkFingerprintProvider {
+    internal fun hasValidatedPhysicalNetwork(context: Context): Boolean = runCatching {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching false
+        val network = activePhysicalNetwork(manager) ?: return@runCatching false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return@runCatching false
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(false)
+
     internal fun activePhysicalNetwork(cm: ConnectivityManager, exclude: Network? = null): Network? {
         val active = cm.activeNetwork?.takeUnless { it == exclude }
         val activeCaps = active?.let(cm::getNetworkCapabilities)

@@ -2,6 +2,8 @@ package com.example.core
 
 import android.app.AlarmManager
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.example.LuxyVpnApplication
@@ -27,6 +29,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 /** autoUpdateHours background refresh: alarms per subscription, receiver refresh, reschedule. */
 @RunWith(RobolectricTestRunner::class)
@@ -40,6 +43,7 @@ class SubscriptionRefreshSchedulingTest {
     fun setUp() = runBlocking {
         app = ApplicationProvider.getApplicationContext()
         server = MockWebServer().apply { start() }
+        setNetworkValidated(true)
         withContext(kotlinx.coroutines.Dispatchers.IO) {
             app.repository.getAllProfiles().forEach { app.repository.deleteProfile(it.id) }
             app.repository.getAllSubscriptions().forEach { app.repository.deleteSubscriptionAndNodes(it.id) }
@@ -63,6 +67,17 @@ class SubscriptionRefreshSchedulingTest {
         Shadows.shadowOf(app.getSystemService(AlarmManager::class.java)).scheduledAlarms.singleOrNull { alarm ->
             Shadows.shadowOf(alarm.operation).savedIntent.data?.schemeSpecificPart == id
         }?.triggerAtMs
+
+    private fun setNetworkValidated(validated: Boolean) {
+        val manager = app.getSystemService(ConnectivityManager::class.java)
+        Shadows.shadowOf(manager).setNetworkCapabilities(checkNotNull(manager.activeNetwork),
+            ShadowNetworkCapabilities.newInstance().also {
+                Shadows.shadowOf(it).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                Shadows.shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                if (validated) Shadows.shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+        )
+    }
 
     @Test
     fun scheduleAllArmsOneAlarmPerTimedSubscriptionAndSkipsDisabledOnes() {
@@ -163,11 +178,7 @@ class SubscriptionRefreshSchedulingTest {
         SubscriptionRefreshScheduler.scheduleAll(app, listOf(subscription), System.currentTimeMillis())
         val alarmsBefore = alarmCount()
 
-        val receiver = SubscriptionRefreshReceiver()
-        receiver.onReceive(app, SubscriptionRefreshScheduler.refreshIntent(app, subscription.id))
-        withTimeout(20_000) {
-            while (app.repository.getAllSubscriptions().single().nodeCount == 0) delay(50)
-        }
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
 
         assertEquals(1, app.repository.getAllSubscriptions().single().nodeCount)
         assertEquals(alarmsBefore, alarmCount())
@@ -188,13 +199,9 @@ class SubscriptionRefreshSchedulingTest {
         val subscription = app.repository.getAllSubscriptions().single()
         app.repository.saveSubscription(subscription.copy(lastUpdatedAt = System.currentTimeMillis() - 13 * 3_600_000L))
         server.enqueue(MockResponse().setBody("$ir#Renamed\n$nl#New"))
-        SubscriptionRefreshReceiver().onReceive(app, SubscriptionRefreshScheduler.refreshIntent(app, subscription.id))
-
-        val refreshed = withTimeout(20_000L) {
-            val profiles = app.repository.profilesFlow.first { it.size == 2 }
-            while (triggerAt(subscription.id) == null) delay(50L)
-            profiles.associateBy { it.address }
-        }
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
+        assertNotNull(triggerAt(subscription.id))
+        val refreshed = app.repository.getAllProfiles().associateBy { it.address }
         val retained = refreshed.getValue("5.160.0.1")
         val added = refreshed.getValue("91.108.4.1")
         assertEquals(original.id, retained.id)
@@ -215,20 +222,13 @@ class SubscriptionRefreshSchedulingTest {
         )
         app.repository.saveSubscription(subscription)
         server.enqueue(MockResponse().setResponseCode(503))
-        val intent = SubscriptionRefreshScheduler.refreshIntent(app, subscription.id)
-        SubscriptionRefreshReceiver().onReceive(app, intent)
-        withTimeout(20_000) {
-            while ((triggerAt(subscription.id) ?: 0L) - SystemClock.elapsedRealtime() < 840_000L) delay(50)
-        }
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
         val failed = requireNotNull(app.repository.getSubscription(subscription.id))
         assertEquals(1, failed.refreshFailureCount)
         assertEquals(subscription.lastUpdatedAt, failed.lastUpdatedAt)
 
         SubscriptionRefreshScheduler.cancel(app, subscription.id)
-        SubscriptionRefreshReceiver().onReceive(app, intent)
-        withTimeout(20_000) {
-            while (triggerAt(subscription.id) == null) delay(50)
-        }
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
         val rearmedDelay = requireNotNull(triggerAt(subscription.id)) - SystemClock.elapsedRealtime()
         assertTrue("Re-armed retry delay was $rearmedDelay ms", rearmedDelay in 840_000L..901_000L)
         assertEquals(failed, app.repository.getSubscription(subscription.id))
@@ -237,10 +237,28 @@ class SubscriptionRefreshSchedulingTest {
 
     @Test
     fun receiverIgnoresUnknownSubscriptions() = runBlocking {
-        val receiver = SubscriptionRefreshReceiver()
-        receiver.onReceive(app, SubscriptionRefreshScheduler.refreshIntent(app, "missing-id"))
-        delay(200)
+        SubscriptionRefreshReceiver().refreshDue(app, "missing-id")
         assertTrue(app.repository.getAllSubscriptions().isEmpty())
+    }
+
+    @Test
+    fun unvalidatedNetworkSkipsHttpAndAppliesBackoffAndDeletionCannotRearm() = runBlocking {
+        setNetworkValidated(false)
+        val subscription = SubscriptionEntity(
+            id = "unvalidated", name = "Feed", url = server.url("/sub").toString(), createdAt = 1L
+        )
+        app.repository.saveSubscription(subscription)
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
+        assertEquals(0, server.requestCount)
+        val failed = requireNotNull(app.repository.getSubscription(subscription.id))
+        assertEquals(1, failed.refreshFailureCount)
+        assertEquals(requireNotNull(failed.lastRefreshFailedAt) + 900_000L, SubscriptionRefreshScheduler.nextDueAt(failed))
+        assertNotNull(triggerAt(subscription.id))
+
+        SubscriptionRefreshScheduler.deleteSubscription(app, app.repository, subscription.id)
+        SubscriptionRefreshReceiver().refreshDue(app, subscription.id)
+        assertEquals(null, triggerAt(subscription.id))
+        assertEquals(0, server.requestCount)
     }
 
     @Test

@@ -1,7 +1,12 @@
 package com.example.core
 
+import com.example.xraycore.VerificationEndpoint
+import com.example.xraycore.VerificationTransport
 import com.example.xraycore.VpnSocketProtector
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -11,14 +16,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 data class SubscriptionFetchResult(
     val success: Boolean,
-    val rawBody: String = "",
     val report: BatchParseReport = BatchParseReport(emptyList(), 0, 0, emptyList()),
     val error: String? = null,
+    val inputFailure: SubscriptionInputFailure? = null,
     /** Quota reported through `subscription-userinfo`, null when the panel omits it. */
     val userInfo: SubscriptionUserInfo? = null,
     /** Panel-supplied name (`profile-title`), usually base64-prefixed. */
@@ -26,6 +32,7 @@ data class SubscriptionFetchResult(
 )
 
 object SubscriptionFetcher {
+    private const val FETCH_TIMEOUT_MS = 25_000L
     /**
      * `profile-title` is either plain UTF-8 or `base64:<payload>`; panels are inconsistent about
      * padding, so decoding is tolerant and falls back to the raw string.
@@ -40,82 +47,113 @@ object SubscriptionFetcher {
         }.getOrNull()?.takeIf { it.isNotEmpty() }
     }
 
-    private val client: OkHttpClient by lazy {
+    private val directClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .socketFactory(VpnSocketProtector.createProtectedSocketFactory())
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(25, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .addInterceptor(SubscriptionRedirectInterceptor)
-            .build()
+            .callTimeout(FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .forSubscriptions()
     }
 
-    suspend fun fetchSubscription(
+    internal suspend fun fetchSubscription(
         url: String,
         subscriptionId: String,
         groupName: String,
         userAgent: String = "LuxyVPN",
-        topNLimit: Int = 0
+        topNLimit: Int = 0,
+        endpoint: VerificationEndpoint? = null
     ): SubscriptionFetchResult = withContext(Dispatchers.IO) {
-        val cleanUrl = url.trim()
-        SubscriptionUrlPolicy.rejection(cleanUrl)?.let { reason ->
-            return@withContext SubscriptionFetchResult(false, error = reason)
+        val cleanUrl = try {
+            SubscriptionUrlPolicy.normalizeInput(url)
+        } catch (failure: SubscriptionInputException) {
+            return@withContext SubscriptionFetchResult(false, error = failure.reason.message, inputFailure = failure.reason)
         }
-        val request = try {
-            Request.Builder().url(cleanUrl).header("User-Agent", userAgent.ifBlank { "LuxyVPN" }).get().build()
-        } catch (_: IllegalArgumentException) {
-            return@withContext SubscriptionFetchResult(false, error = "Invalid subscription URL")
-        }
-        suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resume(
-                        SubscriptionFetchResult(
-                            false,
-                            error = if (e is SubscriptionRedirectException) e.message
-                            else "Subscription request failed. Check your network and URL"
-                        )
-                    )
-                }
+        val request = Request.Builder().url(cleanUrl).header("User-Agent", userAgent.ifBlank { "LuxyVPN" }).build()
+        if (endpoint == null) return@withContext fetch(directClient, request, subscriptionId, groupName, topNLimit)
 
-                override fun onResponse(call: Call, response: Response) {
-                    val result = try {
-                        response.use { resp ->
-                            if (!resp.isSuccessful) {
-                                SubscriptionFetchResult(false, error = "Subscription returned HTTP ${resp.code}")
-                            } else {
-                                val responseBody = resp.body
-                                if ((responseBody?.contentLength() ?: 0) > ImportInput.MAX_BYTES) throw ImportTooLargeException()
-                                val body = responseBody?.byteStream()?.use(ImportInput::readText).orEmpty()
-                                val report = ProxyUriParser.parseBatchWithReport(body, subscriptionId, groupName, topNLimit)
-                                SubscriptionFetchResult(
-                                    success = report.nodes.isNotEmpty(),
-                                    rawBody = body,
-                                    report = report,
-                                    error = if (report.nodes.isEmpty()) {
-                                        report.failures.firstOrNull() ?: "No supported stable Xray servers in subscription"
-                                    } else null,
-                                    userInfo = SubscriptionUserInfo.parse(resp.header("subscription-userinfo")),
-                                    profileTitle = resp.header("profile-title")?.let(::decodePanelTitle)
-                                )
-                            }
-                        }
-                    } catch (_: ImportTooLargeException) {
-                        SubscriptionFetchResult(false, error = ImportInput.TOO_LARGE)
-                    } catch (e: Exception) {
-                        SubscriptionFetchResult(false, error = "Could not read subscription response")
+        val retired = SubscriptionFetchResult(false, error = "VPN stopped during subscription refresh")
+        if (endpoint.retired.isCompleted) return@withContext retired
+        VerificationTransport(endpoint).use { transport ->
+            val client = transport.client(FETCH_TIMEOUT_MS).newBuilder().forSubscriptions()
+            coroutineScope {
+                val fetching = async { fetch(client, request, subscriptionId, groupName, topNLimit) }
+                select {
+                    endpoint.retired.onAwait {
+                        fetching.cancel()
+                        retired
                     }
-                    if (continuation.isActive) continuation.resume(result)
+                    fetching.onAwait { if (endpoint.retired.isCompleted) retired else it }
                 }
-            })
+            }
         }
+    }
+
+    private fun OkHttpClient.Builder.forSubscriptions(): OkHttpClient =
+        followRedirects(false).followSslRedirects(false).addInterceptor(SubscriptionRedirectInterceptor).build()
+
+    private suspend fun fetch(
+        client: OkHttpClient, request: Request, subscriptionId: String, groupName: String, topNLimit: Int
+    ): SubscriptionFetchResult = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!continuation.isActive) return
+                val redirect = e as? SubscriptionRedirectException
+                continuation.resume(SubscriptionFetchResult(
+                    false,
+                    error = redirect?.message ?: "Subscription request failed. Check your network and URL",
+                    inputFailure = redirect?.inputFailure
+                ))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = try {
+                    response.use {
+                        parseResponse(it, subscriptionId, groupName, topNLimit) {
+                            if (call.isCanceled() || !continuation.isActive) throw IOException("Request cancelled")
+                        }
+                    }
+                } catch (_: ImportTooLargeException) {
+                    SubscriptionFetchResult(false, error = ImportInput.TOO_LARGE, inputFailure = SubscriptionInputFailure.TOO_LARGE)
+                } catch (_: Exception) {
+                    SubscriptionFetchResult(false, error = "Could not read subscription response")
+                }
+                if (continuation.isActive) continuation.resume(result)
+            }
+        })
+    }
+
+    private fun parseResponse(
+        response: Response,
+        subscriptionId: String,
+        groupName: String,
+        topNLimit: Int,
+        checkCancelled: () -> Unit
+    ): SubscriptionFetchResult {
+        if (!response.isSuccessful) {
+            return SubscriptionFetchResult(false, error = "Subscription returned HTTP ${response.code}")
+        }
+        val body = response.body
+        if ((body?.contentLength() ?: 0L) > ImportInput.MAX_BYTES) throw ImportTooLargeException()
+        val text = body?.byteStream()?.use(ImportInput::readText).orEmpty()
+        val report = ProxyUriParser.parseBatchWithReport(text, subscriptionId, groupName, topNLimit, checkCancelled)
+        val success = report.nodes.isNotEmpty()
+        return SubscriptionFetchResult(
+            success = success,
+            report = report,
+            error = if (success) null else report.failures.firstOrNull() ?: "No supported stable Xray servers in subscription",
+            inputFailure = SubscriptionInputFailure.TOO_LARGE.takeIf { ImportInput.TOO_LARGE in report.failures },
+            userInfo = SubscriptionUserInfo.parse(response.header("subscription-userinfo")),
+            profileTitle = response.header("profile-title")?.let(::decodePanelTitle)
+        )
     }
 }
 
-private class SubscriptionRedirectException(message: String) : IOException(message)
+private class SubscriptionRedirectException(message: String, val inputFailure: SubscriptionInputFailure? = null) :
+    IOException(message)
 
 /** Follow validated GET redirects in one cancellable call, sharing the request deadline. */
 internal object SubscriptionRedirectInterceptor : Interceptor {
@@ -126,6 +164,7 @@ internal object SubscriptionRedirectInterceptor : Interceptor {
         var request = chain.request()
         var redirects = 0
         while (true) {
+            if (chain.call().isCanceled()) throw IOException("Subscription request cancelled")
             val response = chain.proceed(request)
             val location = response.header("Location")
             if (response.code !in redirectCodes || location == null) return response
@@ -133,11 +172,11 @@ internal object SubscriptionRedirectInterceptor : Interceptor {
 
             if (redirects == MAX_REDIRECTS) throw SubscriptionRedirectException("Too many subscription redirects")
             val nextUrl = request.url.resolve(location)
-                ?: throw SubscriptionRedirectException("Invalid subscription redirect URL")
-            if (request.url.isHttps && !nextUrl.isHttps) {
-                throw SubscriptionRedirectException("Subscription URL must use HTTPS")
+                ?: throw SubscriptionRedirectException("Invalid subscription redirect URL", SubscriptionInputFailure.INVALID_URL)
+            if ((request.url.isHttps && !nextUrl.isHttps) || SubscriptionUrlPolicy.rejection(nextUrl) != null) {
+                val reason = SubscriptionInputFailure.HTTPS_REQUIRED
+                throw SubscriptionRedirectException(reason.message, reason)
             }
-            SubscriptionUrlPolicy.rejection(nextUrl)?.let { throw SubscriptionRedirectException(it) }
             request = request.newBuilder().url(nextUrl).build()
             redirects++
         }

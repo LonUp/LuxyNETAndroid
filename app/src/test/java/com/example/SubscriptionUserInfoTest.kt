@@ -34,7 +34,7 @@ class SubscriptionUserInfoTest {
         assertEquals(100L, info.uploadBytes)
         assertEquals(200L, info.downloadBytes)
         assertEquals(1000L, info.totalBytes)
-        assertEquals(0L, info.expireAtEpochSec)
+        assertNull(info.expireAtEpochSec)
         assertFalse(info.hasExpiry)
     }
 
@@ -45,7 +45,7 @@ class SubscriptionUserInfoTest {
             "upload=0; download=50; total=100; expire=2026-01-01T00:00:00Z"
         )
         requireNotNull(info)
-        assertEquals(0L, info.expireAtEpochSec)
+        assertNull(info.expireAtEpochSec)
         assertEquals(50L, info.usedBytes)
     }
 
@@ -54,7 +54,6 @@ class SubscriptionUserInfoTest {
         assertNull(SubscriptionUserInfo.parse(null))
         assertNull(SubscriptionUserInfo.parse(""))
         assertNull(SubscriptionUserInfo.parse("   "))
-        assertNull(SubscriptionUserInfo.parse("upload=0; download=0; total=0; expire=0"))
         assertNull(SubscriptionUserInfo.parse("garbage"))
     }
 
@@ -95,7 +94,7 @@ class SubscriptionUserInfoTest {
         val info = SubscriptionUserInfo(uploadBytes = 10, downloadBytes = 20)
         assertFalse(info.hasQuota)
         assertEquals(0f, info.usageFraction)
-        assertEquals(0L, info.remainingBytes)
+        assertNull(info.remainingBytes)
         assertEquals(30L, info.usedBytes)
     }
 
@@ -123,5 +122,21 @@ class SubscriptionUserInfoTest {
             Long.MAX_VALUE / 86_400L,
             info.remainingTime(Long.MIN_VALUE).days
         )
+    }
+
+    @Test
+    fun explicitZerosRemainReportedAndOmittedFieldsStayAbsent() {
+        val zeros = requireNotNull(SubscriptionUserInfo.parse("upload=0; download=0; total=0; expire=0"))
+        assertEquals(0L, zeros.usedBytes)
+        assertEquals(0L, zeros.totalBytes)
+        assertEquals(0L, zeros.expireAtEpochSec)
+        assertTrue(zeros.hasCompleteUsage)
+        assertFalse(zeros.isExpired())
+        val partial = requireNotNull(SubscriptionUserInfo.parse("download=0; total=1024"))
+        assertNull(partial.uploadBytes)
+        assertEquals(0L, partial.downloadBytes)
+        assertNull(partial.remainingBytes)
+        assertFalse(partial.hasCompleteUsage)
+        assertNull(requireNotNull(SubscriptionUserInfo.parse("total=1024")).usedBytes)
     }
 }

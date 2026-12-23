@@ -18,13 +18,15 @@ import com.example.core.NetworkFingerprintProvider
 import com.example.core.ProbeBatchPolicy
 import com.example.core.ProfileHealthObservation
 import com.example.core.ServerCountryResolver
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionRefreshSchedule
 import com.example.core.SubscriptionRefreshScheduler
 import com.example.core.ServerProbe
 import com.example.core.SmartCleanupAnalyzer
-import com.example.core.SubscriptionUserInfo
+import com.example.core.userInfo
 import com.example.data.import.ImportSummary
-import com.example.data.import.ProfileImporter
 import com.example.data.local.ServerProfileEntity
+import com.example.data.local.SettingsUnavailableException
 import com.example.data.local.SubscriptionEntity
 import com.example.data.model.ConnectionSourceSummary
 import com.example.data.model.ConnectionState
@@ -41,7 +43,8 @@ import com.example.data.model.SmartCleanupPlan
 import com.example.data.model.TrashEntry
 import com.example.data.repository.BackupRepositoryHelper
 import com.example.data.repository.BackupRestoreSummary
-import com.example.i18n.LocaleManager
+import com.example.data.repository.RestoreReconciliationException
+import com.example.vpn.TunnelManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +57,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -76,14 +80,17 @@ class LuxyVpnViewModel internal constructor(
     private val tunnelManager = app.tunnelManager
     private val countryDetector = app.countryDetector
     private val serverProbe: ServerProbe get() = customProbe ?: app.serverProbe
-    private val importer = ProfileImporter(repository, countryDetector)
+    private val importer = app.subscriptionImporter
     private val operation = Mutex()
     private var selectionJob: Job? = null
     private var retestJob: Job? = null
     private var lastTrashPurgeAtElapsedMs = Long.MIN_VALUE
+    private val _uiNotice = MutableStateFlow<String?>(null)
+    val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
 
     val settings: StateFlow<StabilitySettings> = repository.settingsFlow
         .map(ClientPolicy::settings)
+        .catch { showNotice("Could not read settings") }
         .stateIn(viewModelScope, SharingStarted.Eagerly, ClientPolicy.settings(StabilitySettings()))
 
     val allProfiles: StateFlow<List<ServerProfileEntity>> = repository.profilesFlow
@@ -97,6 +104,10 @@ class LuxyVpnViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val telemetry: StateFlow<TunnelTelemetry> = tunnelManager.telemetry
+    internal val networkFingerprint = tunnelManager.networkRoutes
+        .map { it.snapshot.fingerprint }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tunnelManager.networkRoutes.value.snapshot.fingerprint)
     val homeTelemetry: StateFlow<TunnelTelemetry> = telemetry
         .map { it.toHomeSnapshot() }
         .distinctUntilChanged()
@@ -110,13 +121,14 @@ class LuxyVpnViewModel internal constructor(
         allProfiles,
         subscriptions,
         telemetry.map { it.activeNode?.id }.distinctUntilChanged(),
-        settings.map { it.activeProfileId to it.dismissedCleanupKeys }.distinctUntilChanged()
-    ) { all, subs, activeNodeId, (selectedProfileId, dismissedKeys) ->
+        settings.map { it.activeProfileId to it.dismissedCleanupKeys }.distinctUntilChanged(),
+        networkFingerprint
+    ) { all, subs, activeNodeId, (selectedProfileId, dismissedKeys), fingerprint ->
         SmartCleanupAnalyzer.analyze(
             allProfiles = all,
             subscriptions = subs,
             activeNodeId = activeNodeId,
-            currentNetworkFingerprint = NetworkFingerprintProvider.current(app),
+            currentNetworkFingerprint = fingerprint,
             dismissedKeys = dismissedKeys,
             selectedProfileId = selectedProfileId
         )
@@ -171,9 +183,7 @@ class LuxyVpnViewModel internal constructor(
 
         val subSummaries = subs.map { sub ->
             val counts = countsBySubscription[sub.id]
-            val used = SubscriptionUserInfo.usedBytes(sub.uploadBytes, sub.downloadBytes)
-            val expired = sub.expireAtEpochSec > 0L && sub.expireAtEpochSec <= nowSec
-            val exhausted = sub.totalBytes > 0L && used >= sub.totalBytes
+            val quota = sub.userInfo
             val failed = !sub.lastError.isNullOrBlank() || sub.lastStatus.equals("Failed", ignoreCase = true)
             val connectedHere = activeNode != null &&
                 SourceType.parse(activeNode.sourceType) == SourceType.SUBSCRIPTION &&
@@ -186,7 +196,7 @@ class LuxyVpnViewModel internal constructor(
                 eligibleCount = counts?.eligible ?: 0,
                 isEnabledForConnection = sub.isEnabledForConnection,
                 isConnected = connectedHere,
-                hasError = failed || expired || exhausted,
+                hasError = failed || quota.isExpired(nowSec) || quota.isExhausted,
                 subscription = sub
             )
         }
@@ -222,8 +232,9 @@ class LuxyVpnViewModel internal constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val manualCounts: StateFlow<ManualConfigCounts> = combine(manualProfiles, smartCleanupPlan) { list, cleanupPlan ->
-            val netFp = NetworkFingerprintProvider.current(app)
+    val manualCounts: StateFlow<ManualConfigCounts> = combine(
+        manualProfiles, smartCleanupPlan, networkFingerprint
+    ) { list, cleanupPlan, netFp ->
             val nowMs = System.currentTimeMillis()
             var working = 0
             var failed = 0
@@ -285,12 +296,9 @@ class LuxyVpnViewModel internal constructor(
     val sourceChangePendingReconnect: StateFlow<Boolean> = _sourceChangePendingReconnect.asStateFlow()
     private val _lastDeletedBatch = MutableStateFlow<DeletedBackupBatch?>(null)
     val lastDeletedBatch: StateFlow<DeletedBackupBatch?> = _lastDeletedBatch.asStateFlow()
-    private val _uiNotice = MutableStateFlow<String?>(null)
-    val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
     private val _detailsExpanded = MutableStateFlow(false)
     val detailsExpanded: StateFlow<Boolean> = _detailsExpanded.asStateFlow()
-    private val _appLanguage = MutableStateFlow(LocaleManager.currentTag(app))
-    internal val appLanguage: StateFlow<String> = _appLanguage.asStateFlow()
+    internal val appLanguage: StateFlow<String> = app.appLanguage
 
     // Survives rotation while the picker is open, but never enters Android saved state.
     internal var pendingExportPassphrase: String? = null
@@ -372,7 +380,8 @@ class LuxyVpnViewModel internal constructor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                if (reportSettingsFailure(failure)) return@launch
                 showNotice("Could not select a server. Try again")
             } finally {
                 if (selectionJob == currentCoroutineContext()[Job]) {
@@ -413,7 +422,7 @@ class LuxyVpnViewModel internal constructor(
         _isSelectingFastestServer.value = true
         selectionJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val currentSettings = repository.getSettings()
+                val currentSettings = repository.getConnectionSettings()
                 val selectedCountry = currentSettings.selectedCountryCode
                 val all = repository.getAllProfiles()
                 val subs = repository.getAllSubscriptions()
@@ -440,7 +449,8 @@ class LuxyVpnViewModel internal constructor(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                if (reportSettingsFailure(failure)) return@launch
                 showNotice("Could not select a server. Try again")
             } finally {
                 if (selectionJob == currentCoroutineContext()[Job]) {
@@ -458,7 +468,7 @@ class LuxyVpnViewModel internal constructor(
         startingSession: TunnelTelemetry
     ) {
         currentCoroutineContext().ensureActive()
-        val currentSettings = repository.getSettings()
+        val currentSettings = repository.getConnectionSettings()
         if (currentSettings.selectedCountryCode != selectedCountry) {
             showNotice("Selected location changed. Try again")
             return
@@ -488,7 +498,13 @@ class LuxyVpnViewModel internal constructor(
         currentCoroutineContext().ensureActive()
         if (!sameSession(startingSession, telemetry.value)) return
         _sourceChangePendingReconnect.value = false
-        tunnelManager.connectCandidates(eligible, selectedCountry)
+        if (!tunnelManager.connectCandidates(eligible, selectedCountry)) showNotice(RESTORE_BUSY)
+    }
+
+    private fun reportSettingsFailure(failure: Exception): Boolean {
+        if (failure !is SettingsUnavailableException && failure !is RestoreReconciliationException) return false
+        showNotice(checkNotNull(failure.message))
+        return true
     }
 
     private fun planFailureMessage(plan: AutomaticServerSelector.SelectionPlan): String = when (plan) {
@@ -652,25 +668,17 @@ class LuxyVpnViewModel internal constructor(
         if (!operation.tryLock()) return Result.failure(IllegalStateException(RESTORE_BUSY))
         try {
             if (tunnelManager.isTunnelActiveOrConnecting()) {
-                return Result.failure(IllegalStateException(RESTORE_CONNECTED))
+                return Result.failure(IllegalStateException(TunnelManager.RESTORE_CONNECTED))
             }
             _isImporting.value = true
             val rawBackup = readBackup()
-            if (tunnelManager.isTunnelActiveOrConnecting()) {
-                return Result.failure(IllegalStateException(RESTORE_CONNECTED))
+            val result = tunnelManager.whileDisconnectedForRestore {
+                repository.restoreBackup(rawBackup, passphrase, countryDetector)
             }
-            return BackupRepositoryHelper.restoreBackup(
-                db = app.database,
-                dataStore = app.settingsDataStore,
-                rawBackup = rawBackup,
-                passphrase = passphrase,
-                countryDetector = countryDetector
-            ).onSuccess {
-                val language = repository.getSettings().language
-                LocaleManager.setTag(app, language)
-                _appLanguage.value = language
+            if (result.isSuccess || result.exceptionOrNull() is RestoreReconciliationException) {
                 rescheduleSubscriptionRefreshAlarms()
             }
+            return result
         } finally {
             _isImporting.value = false
             operation.unlock()
@@ -706,11 +714,13 @@ class LuxyVpnViewModel internal constructor(
                         ?: error("Could not open backup file")
                 }
                 val summary = result.getOrElse { failure ->
-                    when (failure.message) {
-                        RESTORE_CONNECTED -> showNotice(RESTORE_CONNECTED)
-                        RESTORE_BUSY -> showNotice(RESTORE_BUSY)
-                        else -> showNotice("Invalid backup file or wrong passphrase")
+                    val notice = when {
+                        failure is RestoreReconciliationException -> checkNotNull(failure.message)
+                        failure.message == TunnelManager.RESTORE_CONNECTED -> TunnelManager.RESTORE_CONNECTED
+                        failure.message == RESTORE_BUSY -> RESTORE_BUSY
+                        else -> "Invalid backup file or wrong passphrase"
                     }
+                    showNotice(notice)
                     return@launch
                 }
                 showNotice(
@@ -777,8 +787,7 @@ class LuxyVpnViewModel internal constructor(
             _isRetesting.value = true
             _retestProgress.value = 0 to ids.size
             try {
-                val idSet = ids.toHashSet()
-                val targets = repository.getAllProfiles().filter { it.id in idSet }
+                val targets = repository.getProfiles(ids)
                 if (targets.isEmpty()) return@launch
                 val nextIdx = AtomicInteger(0)
                 val total = targets.size
@@ -834,15 +843,12 @@ class LuxyVpnViewModel internal constructor(
         viewModelScope.launch { importDeepLinkUriAsync(uri) }
     }
 
-    fun importSubscriptionUrl(rawUrl: String, customName: String = "") {
-        viewModelScope.launch { importSubscriptionUrlAsync(rawUrl, customName) }
-    }
-
     suspend fun importSubscriptionUrlAsync(
         rawUrl: String,
         customName: String = "",
-        groupName: String = "Imported"
-    ): ImportSummary = importInput { importer.importSubscriptionUrl(rawUrl, customName, groupName) }
+        groupName: String = "Imported",
+        schedule: SubscriptionRefreshSchedule = SubscriptionRefreshSchedule.DEFAULT
+    ): ImportSummary = importInput { importer.importSubscriptionUrl(rawUrl, customName, groupName, schedule) }
 
     suspend fun importDeepLinksAsync(rawInput: String, groupName: String = "Imported"): ImportSummary =
         importInput { importer.importText(rawInput, groupName) }
@@ -857,63 +863,69 @@ class LuxyVpnViewModel internal constructor(
         } else importer.importText(uri.toString())
     }
 
-    fun refreshSubscription(id: String) = manageSubscription(
-        "Subscription updated", "Could not update subscription"
-    ) {
-        val summary = importer.refreshSubscription(id)
-        check(summary.subscriptions == 1)
-    }
-
-    fun saveSubscription(id: String, name: String, url: String) = manageSubscription(
-        "Subscription saved", "Could not save subscription"
-    ) { repository.editSubscription(id, name, url) }
-
-    fun deleteSubscription(id: String) = manageSubscription(
-        "Subscription deleted", "Could not delete subscription"
-    ) {
-        repository.deleteSubscriptionAndNodes(id)
-        SubscriptionRefreshScheduler.cancel(app, id)
-    }
-
-    private fun manageSubscription(success: String, failure: String, action: suspend () -> Unit) {
-        if (!operation.tryLock()) {
-            showNotice("Wait for the current operation to finish")
-            return
-        }
-        if (telemetry.value.connectionState != ConnectionState.DISCONNECTED &&
-            telemetry.value.connectionState != ConnectionState.ERROR) {
-            operation.unlock()
-            showNotice("Disconnect before managing subscriptions")
-            return
-        }
-        _isImporting.value = true
-        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                val notice = try {
-                    action()
-                    success
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    failure
-                }
-                rescheduleSubscriptionRefreshAlarms()
-                showNotice(notice)
-            } finally {
-                _isImporting.value = false
-                operation.unlock()
+    fun refreshSubscription(id: String) {
+        viewModelScope.launch {
+            manageSubscription("Subscription updated", "Could not update subscription") {
+                val summary = importer.refreshSubscription(id)
+                summary.subscriptionFailure?.let { throw SubscriptionInputException(it) }
+                check(summary.subscriptions == 1)
             }
+        }
+    }
+
+    suspend fun saveSubscription(
+        id: String, name: String, url: String, schedule: SubscriptionRefreshSchedule
+    ): Result<Unit> = manageSubscription(
+        "Subscription saved", "Could not save subscription"
+    ) { repository.editSubscription(id, name, url, schedule.hours) }
+
+    fun deleteSubscription(id: String) {
+        viewModelScope.launch {
+            manageSubscription("Subscription deleted", "Could not delete subscription") {
+                SubscriptionRefreshScheduler.deleteSubscription(app, repository, id)
+            }
+        }
+    }
+
+    private suspend fun manageSubscription(success: String, failure: String, action: suspend () -> Unit): Result<Unit> {
+        if (!operation.tryLock()) {
+            showNotice(RESTORE_BUSY)
+            return Result.failure(IllegalStateException(RESTORE_BUSY))
+        }
+        try {
+            if (tunnelManager.isTunnelActiveOrConnecting()) {
+                val message = "Disconnect before managing subscriptions"
+                showNotice(message)
+                return Result.failure(IllegalStateException(message))
+            }
+            _isImporting.value = true
+            val result = try {
+                action()
+                Result.success(Unit)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (invalid: SubscriptionInputException) {
+                Result.failure(invalid)
+            } catch (_: Exception) {
+                Result.failure(IllegalStateException(failure))
+            }
+            rescheduleSubscriptionRefreshAlarms()
+            showNotice(result.exceptionOrNull()?.message ?: success)
+            return result
+        } finally {
+            _isImporting.value = false
+            operation.unlock()
         }
     }
 
     /** Re-arms autoUpdateHours alarms after any subscription change. */
     private suspend fun rescheduleSubscriptionRefreshAlarms() {
-        runCatching {
-            SubscriptionRefreshScheduler.scheduleAll(
-                app,
-                repository.getAllSubscriptions(),
-                System.currentTimeMillis()
-            )
+        try {
+            SubscriptionRefreshScheduler.reconcile(app, repository)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Startup and the next alarm reconcile from stored state.
         }
     }
 
@@ -989,6 +1001,5 @@ class LuxyVpnViewModel internal constructor(
         const val MANUAL_SOURCE_ID = "manual"
         private const val TRASH_PURGE_INTERVAL_MS = 60L * 60L * 1000L
         private const val RESTORE_BUSY = "Wait for the current operation to finish"
-        private const val RESTORE_CONNECTED = "Disconnect before restoring a backup"
     }
 }

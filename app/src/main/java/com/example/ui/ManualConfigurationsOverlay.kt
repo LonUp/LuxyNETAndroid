@@ -102,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.ConfigIdentityLabel
 import com.example.core.CountryOption
+import com.example.core.EncryptedConfigVault
 import com.example.core.NetworkFingerprintProvider
 import com.example.core.ServerCountryResolver
 import com.example.data.local.ServerProfileEntity
@@ -177,7 +178,8 @@ fun ManualConfigurationsOverlay(
     onRestoreTrash: (List<String>) -> Unit = {},
     onPermanentlyDeleteTrash: (List<String>) -> Unit = {},
     onDismissCleanupSuggestions: (List<SmartCleanupItem>) -> Unit = {},
-    subscriptionNames: Map<String, String> = emptyMap()
+    subscriptionNames: Map<String, String> = emptyMap(),
+    networkFingerprint: String = ""
 ) {
     BackHandler(onBack = onClose)
 
@@ -194,7 +196,8 @@ fun ManualConfigurationsOverlay(
             }
         }
     }
-    val netFp = remember(context) { NetworkFingerprintProvider.current(context) }
+    val netFp = if (networkFingerprint.isEmpty()) remember(context) { NetworkFingerprintProvider.current(context) }
+    else networkFingerprint
     val unknownProfileIds = remember(profiles) {
         profiles.filter {
             ServerCountryResolver.effectiveConfidence(it) == CountryConfidence.UNKNOWN
@@ -285,8 +288,8 @@ fun ManualConfigurationsOverlay(
                     optionCache.getOrPut(c) { ServerCountryResolver.optionForCode(c, locale) }
                 }
                 if (q.isNotEmpty()) {
-                    val hit = p.name.lowercase(Locale.ROOT).contains(q) ||
-                        p.address.lowercase(Locale.ROOT).contains(q) ||
+                    val hit = EncryptedConfigVault.sanitizeLogText(p.name, p).lowercase(Locale.ROOT).contains(q) ||
+                        (!p.isLocked && p.address.lowercase(Locale.ROOT).contains(q)) ||
                         p.protocol.lowercase(Locale.ROOT).contains(q) ||
                         (code?.lowercase(Locale.ROOT)?.contains(q) == true) ||
                         (option?.name?.lowercase(Locale.ROOT)?.contains(q) == true)
@@ -1089,15 +1092,16 @@ fun ManualConfigurationsOverlay(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = detailProfile.name,
+                    text = EncryptedConfigVault.sanitizeLogText(detailProfile.name, detailProfile),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onBackground
                 )
                 Text(
                     text = BidiText.isolateLtr(
-                        "${detailProfile.protocol} • ${detailProfile.address}:${detailProfile.port} • " +
-                            "${detailProfile.transport}/${detailProfile.security}",
+                        "${detailProfile.protocol} • " + EncryptedConfigVault.redactEndpointLabel(
+                            detailProfile, stringResource(R.string.locked_vault_endpoint)
+                        ),
                         locale
                     ),
                     style = MaterialTheme.typography.bodySmall.copy(
@@ -1215,7 +1219,7 @@ fun ManualConfigurationsOverlay(
                     Text(
                         text = stringResource(
                             R.string.manual_detail_exit_ip,
-                            BidiText.isolateLtr(ip, locale)
+                            BidiText.isolateLtr(EncryptedConfigVault.sanitizeLogText(ip, detailProfile), locale)
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant
@@ -1225,7 +1229,10 @@ fun ManualConfigurationsOverlay(
                     detailProfile.lastErrorCategory != ErrorCategory.NONE.name
                 ) {
                     Text(
-                        text = stringResource(R.string.manual_detail_error, detailProfile.lastErrorMessage),
+                        text = stringResource(
+                            R.string.manual_detail_error,
+                            EncryptedConfigVault.sanitizeLogText(detailProfile.lastErrorMessage, detailProfile)
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.error
                     )
@@ -1430,7 +1437,7 @@ private fun ManualConfigRow(
                         )
                     }
                     Text(
-                        text = profile.name,
+                        text = EncryptedConfigVault.sanitizeLogText(profile.name, profile),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = if (profile.isEnabled) colors.onSurface else colors.onSurfaceVariant,
@@ -1444,7 +1451,8 @@ private fun ManualConfigRow(
                     ) {
                         Icon(
                             imageVector = if (profile.isPinned) Icons.Rounded.Star else Icons.Outlined.StarBorder,
-                            contentDescription = stringResource(R.string.manual_preferred_toggle_cd, profile.name),
+                            contentDescription = stringResource(R.string.manual_preferred_toggle_cd,
+                                EncryptedConfigVault.sanitizeLogText(profile.name, profile)),
                             tint = if (profile.isPinned) colors.primary else colors.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
@@ -1496,7 +1504,8 @@ private fun ManualConfigRow(
                             modifier = Modifier.weight(1f, fill = false)
                         )
                     }
-                    val toggleCd = "${profile.name} ${stringResource(R.string.manual_detail_enable)}"
+                    val name = EncryptedConfigVault.sanitizeLogText(profile.name, profile)
+                    val toggleCd = "$name ${stringResource(R.string.manual_detail_enable)}"
                     Switch(
                         checked = profile.isEnabled,
                         onCheckedChange = onToggleEnabled,

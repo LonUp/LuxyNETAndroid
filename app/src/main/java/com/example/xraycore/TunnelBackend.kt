@@ -11,7 +11,7 @@ internal interface TunnelBackend {
 
     /** Stops only this or an older attempt; delayed teardown must not stop a newer core. */
     fun stop(throughAttempt: Long): Deferred<Unit>
-    fun queryTrafficStats(): Pair<Long, Long> = 0L to 0L
+    fun queryTrafficStats(attempt: Long): Pair<Long, Long>? = null
 
     fun lastCoreError(): String? = null
 
@@ -23,7 +23,7 @@ internal class XrayBackend(private val context: Context, private val onStopped: 
         XrayEngine.start(context, configJson, tunFd, attempt, endpoint, onStopped)
 
     override fun stop(throughAttempt: Long) = XrayEngine.stop(throughAttempt)
-    override fun queryTrafficStats(): Pair<Long, Long> = XrayEngine.queryTrafficStats()
+    override fun queryTrafficStats(attempt: Long): Pair<Long, Long>? = XrayEngine.queryTrafficStats(attempt)
 
     override fun lastCoreError(): String? = XrayEngine.lastCoreError()
 

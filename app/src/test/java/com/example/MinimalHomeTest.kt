@@ -392,7 +392,7 @@ class MinimalHomeTest {
         )
         compose.onNodeWithText("IP").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("🇳🇱 203.0.113.7").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Total").performScrollTo().assertIsDisplayed()
+         compose.onNodeWithText("Proxied traffic").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("12.3 MB").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("1.23 MB").performScrollTo().assertIsDisplayed()
         listOf("Exit Country", "Uptime", "Download", "Upload", "Status").forEach {
@@ -478,7 +478,7 @@ class MinimalHomeTest {
         )
         compose.onNodeWithText("جزئیات اتصال").assertIsDisplayed()
         compose.onNodeWithText("IP").assertIsDisplayed()
-        compose.onNodeWithText("مجموع").assertIsDisplayed()
+         compose.onNodeWithText("ترافیک عبوری از پراکسی").assertIsDisplayed()
         screenshot("connected-expanded-fa-large")
         for (amount in listOf("۱۲٫۳ مگابایت", "۱٫۲۳ مگابایت")) {
             val layouts = mutableListOf<TextLayoutResult>()
@@ -498,7 +498,7 @@ class MinimalHomeTest {
             detailsExpanded = true
         )
         compose.onNodeWithContentDescription("Disconnect").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Total").performScrollTo().assertIsDisplayed()
+         compose.onNodeWithText("Proxied traffic").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("2 sources enabled").performScrollTo().assertIsDisplayed()
     }
 

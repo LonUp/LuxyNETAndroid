@@ -6,7 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import com.example.data.local.SubscriptionAlarmState
 import com.example.data.local.SubscriptionEntity
+import com.example.data.repository.LuxyVpnRepository
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Schedules per-subscription background refreshes on [SubscriptionEntity.autoUpdateHours].
  *
@@ -21,8 +25,33 @@ object SubscriptionRefreshScheduler {
     const val ACTION_REFRESH_DUE = "com.example.core.SUBSCRIPTION_REFRESH_DUE"
     internal const val REFRESH_URI_SCHEME = "luxynet-subscription"
     private val retryDelaysMinutes = longArrayOf(15, 30, 60, 120, 240)
+    private val reconciliation = Mutex()
 
-    fun scheduleAll(context: Context, subscriptions: List<SubscriptionEntity>, nowMs: Long) {
+    /** Read current rows under the same lock used to remove a subscription and its alarm. */
+    internal suspend fun reconcile(context: Context, repository: LuxyVpnRepository, id: String? = null) {
+        reconciliation.withLock {
+            val now = System.currentTimeMillis()
+            val states = repository.getSubscriptionAlarmStates(id)
+            if (id != null && states.isEmpty()) cancel(context, id)
+            else scheduleStates(context, states, now)
+        }
+    }
+
+    internal suspend fun deleteSubscription(context: Context, repository: LuxyVpnRepository, id: String) {
+        reconciliation.withLock {
+            try {
+                repository.deleteSubscriptionAndNodes(id)
+            } finally {
+                if (repository.getSubscription(id) == null) cancel(context, id)
+            }
+        }
+    }
+
+    internal fun scheduleAll(context: Context, subscriptions: List<SubscriptionEntity>, nowMs: Long) {
+        scheduleStates(context, subscriptions.map { it.alarmState() }, nowMs)
+    }
+
+    private fun scheduleStates(context: Context, subscriptions: List<SubscriptionAlarmState>, nowMs: Long) {
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         subscriptions.forEach { subscription ->
             val dueAt = nextDueAt(subscription)
@@ -41,7 +70,9 @@ object SubscriptionRefreshScheduler {
         }
     }
 
-    internal fun nextDueAt(subscription: SubscriptionEntity): Long? {
+    internal fun nextDueAt(subscription: SubscriptionEntity): Long? = nextDueAt(subscription.alarmState())
+
+    private fun nextDueAt(subscription: SubscriptionAlarmState): Long? {
         val intervalMs = subscription.autoUpdateHours * 3_600_000L
         if (intervalMs <= 0L) return null
         val normalDueAt = (subscription.lastUpdatedAt ?: subscription.createdAt) + intervalMs
@@ -51,12 +82,15 @@ object SubscriptionRefreshScheduler {
         return maxOf(normalDueAt, failedAt + retryDelayMs)
     }
 
-    fun cancel(context: Context, subscriptionId: String) {
+    private fun SubscriptionEntity.alarmState() =
+        SubscriptionAlarmState(id, autoUpdateHours, createdAt, lastUpdatedAt, lastRefreshFailedAt, refreshFailureCount)
+
+    internal fun cancel(context: Context, subscriptionId: String) {
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         cancel(context, alarmManager, subscriptionId)
     }
 
-    fun cancelAll(context: Context, subscriptions: List<SubscriptionEntity>) {
+    internal fun cancelAll(context: Context, subscriptions: List<SubscriptionEntity>) {
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         subscriptions.forEach { cancel(context, alarmManager, it.id) }
     }

@@ -164,13 +164,14 @@ object EncryptedConfigVault {
         return profile.isLocked && profile.vaultExpiresAtMs != null && nowMs > profile.vaultExpiresAtMs
     }
 
-    fun redactEndpointLabel(profile: ServerProfileEntity): String {
-        return if (profile.isLocked) {
-            "Locked Vault Endpoint • ${profile.transport}/${profile.security}"
-        } else {
-            "${profile.address}:${profile.port} • ${profile.transport}/${profile.security}"
+    fun endpointForDisplay(profile: ServerProfileEntity, lockedLabel: String): String? =
+        if (profile.isLocked) lockedLabel
+        else profile.address.takeIf { it.isNotBlank() }?.let { address ->
+            if (profile.port > 0) "$address:${profile.port}" else address
         }
-    }
+
+    fun redactEndpointLabel(profile: ServerProfileEntity, lockedLabel: String = "Locked Vault Endpoint"): String =
+        "${endpointForDisplay(profile, lockedLabel).orEmpty()} • ${profile.transport}/${profile.security}"
 
     fun sanitizeLogText(text: String, activeProfile: ServerProfileEntity?): String {
         if (activeProfile == null || !activeProfile.isLocked || text.isEmpty()) return text

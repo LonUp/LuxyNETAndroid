@@ -16,9 +16,10 @@ import kotlinx.coroutines.launch
         RoutingRuleEntity::class,
         StabilityEventEntity::class,
         NetworkStrategyEntity::class,
-        DeletedProfileBackupEntity::class
+        DeletedProfileBackupEntity::class,
+        PendingRestoreSettings::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class LuxyVpnDatabase : RoomDatabase() {
@@ -28,6 +29,7 @@ abstract class LuxyVpnDatabase : RoomDatabase() {
     abstract fun stabilityEventDao(): StabilityEventDao
     abstract fun networkStrategyDao(): NetworkStrategyDao
     abstract fun deletedProfileBackupDao(): DeletedProfileBackupDao
+    internal abstract fun pendingRestoreSettingsDao(): PendingRestoreSettingsDao
     companion object {
         @Volatile
         private var INSTANCE: LuxyVpnDatabase? = null

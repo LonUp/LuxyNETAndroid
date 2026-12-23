@@ -79,6 +79,10 @@ object UiText {
         "Backup exported" to "نسخهٔ پشتیبان ذخیره شد",
         "Could not export backup" to "ذخیرهٔ نسخهٔ پشتیبان ممکن نشد",
         "Invalid backup file or wrong passphrase" to "فایل پشتیبان نامعتبر است یا گذرواژه اشتباه است",
+        "Backup data was restored, but settings could not be applied. Try again before connecting." to
+            "داده‌های پشتیبان بازیابی شدند، اما تنظیمات اعمال نشدند. قبل از اتصال دوباره تلاش کنید.",
+        "Could not read settings" to "خواندن تنظیمات ممکن نشد",
+        "Subscription URL already exists" to "این نشانی اشتراک از قبل وجود دارد",
         "Disconnect before restoring a backup" to "پیش از بازیابی نسخهٔ پشتیبان، اتصال را قطع کنید"
     )
     private val imported = Regex("^Imported (\\d+) server\\(s\\)$")

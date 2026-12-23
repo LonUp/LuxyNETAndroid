@@ -28,6 +28,7 @@ import com.example.data.model.MeasurementType
 import com.example.data.model.TunnelTelemetry
 import com.example.data.model.VerificationState
 import com.example.data.repository.LuxyVpnRepository
+import com.example.data.repository.RestoreReconciliationException
 import com.example.xraycore.LuxyVpnCore
 import com.example.xraycore.TunnelConnectivityCheck
 import com.example.xraycore.VerificationEndpoint
@@ -82,6 +83,8 @@ class TunnelManager internal constructor(
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tunnelMutex = Mutex()
+    private val connectionAdmission = Any()
+    private var restoringBackup = false
     private val connectionRequests = AtomicLong(0L)
     private val attempts = AtomicLong(0L)
     @Volatile private var attemptOwner: AttemptOwner? = null
@@ -89,7 +92,11 @@ class TunnelManager internal constructor(
     private val core = LuxyVpnCore(XrayBackend(context) { attempt ->
         onTunnelFailed(attempt, "VPN core stopped")
     })
-    private val trafficStats: () -> Pair<Long, Long> = trafficStatsProvider ?: { core.queryTrafficStats() }
+    private val trafficStats: (Long) -> Pair<Long, Long>? = if (trafficStatsProvider == null) {
+        core::queryTrafficStats
+    } else {
+        { trafficStatsProvider() }
+    }
     private val networkMonitor = networkMonitorFactory(context)
     private var candidates: List<ServerProfileEntity> = emptyList()
     private var candidateIndex = 0
@@ -140,6 +147,7 @@ class TunnelManager internal constructor(
     }
 
     internal fun currentNetworkGeneration(): Long = networkMonitor.sample().generation
+    internal val networkRoutes: StateFlow<NetworkRoute> get() = networkMonitor.routes
 
     internal fun observeHealth(): HealthObservationTime {
         val observedAt = System.nanoTime()
@@ -157,11 +165,20 @@ class TunnelManager internal constructor(
     internal fun currentAttemptId(): Long = attempts.get()
     internal fun currentRequestId(): Long = connectionRequests.get()
 
+    internal suspend fun subscriptionEndpoint(): VerificationEndpoint? = tunnelMutex.withLock {
+        val current = _telemetry.value
+        val attempt = establishedTunnel?.attempt ?: return@withLock null
+        if (current.connectionState == ConnectionState.CONNECTED && current.socksReachable && isCurrentAttempt(attempt)) {
+            core.endpoint(attempt)
+        } else null
+    }
+
     internal suspend fun switchCountryAndConnect(
         target: String?,
         expectedRequest: Long
     ): AutomaticServerSelector.SelectionPlan? = tunnelMutex.withLock {
         val caller = currentCoroutineContext()
+        repository.reconcilePendingRestore()
         repository.commitCountrySwitch(
             target, activeNetworkFingerprint(),
             stillCurrent = {
@@ -186,11 +203,27 @@ class TunnelManager internal constructor(
             s == ConnectionState.DISCONNECTING
     }
 
+    internal suspend fun <T> whileDisconnectedForRestore(restore: suspend () -> Result<T>): Result<T> {
+        if (isTunnelActiveOrConnecting()) return Result.failure(IllegalStateException(RESTORE_CONNECTED))
+        return tunnelMutex.withLock {
+            synchronized(connectionAdmission) {
+                if (isTunnelActiveOrConnecting()) return@withLock Result.failure(IllegalStateException(RESTORE_CONNECTED))
+                restoringBackup = true
+            }
+            try {
+                restore()
+            } finally {
+                synchronized(connectionAdmission) { restoringBackup = false }
+            }
+        }
+    }
+
     /** Hands off synchronously so a second click always cancels, never starts a second selector. */
     fun connectCandidates(
         profiles: List<ServerProfileEntity>,
         selectedCountryCode: String? = null
-    ) {
+    ): Boolean = synchronized(connectionAdmission) {
+        if (restoringBackup) return@synchronized false
         intentionalDisconnect = false
         lastSelectedCountryCode = ServerCountryResolver.normalizeCode(selectedCountryCode)
         networkMonitor.sample()
@@ -201,6 +234,7 @@ class TunnelManager internal constructor(
             .toList()
         lastConnectCandidates = eligible
         val request = connectionRequests.incrementAndGet()
+        core.retireEndpoint(attempts.get())
         recoveryJob?.cancel()
         recoveryJob = null
         trafficStatsJob?.cancel()
@@ -235,6 +269,7 @@ class TunnelManager internal constructor(
                 startNextCandidateLocked(request, "No supported server is available")
             }
         }
+        true
     }
 
     private suspend fun startNextCandidateLocked(request: Long, failure: String) {
@@ -279,7 +314,7 @@ class TunnelManager internal constructor(
             }
         )
         return try {
-            val settings = ClientPolicy.settings(repository.getSettings())
+            val settings = ClientPolicy.settings(repository.getConnectionSettings())
             if (!isCurrentRequest(request)) return false
             core.startCore(profile, settings, attempt)
             if (!isCurrentRequest(request)) {
@@ -502,7 +537,8 @@ class TunnelManager internal constructor(
                 val tunnel = EstablishedTunnel(attempt, readMode)
                 establishedTunnel = tunnel
                 val nowElapsed = SystemClock.elapsedRealtime()
-                val baseline = runCatching { trafficStats() }.getOrDefault(0L to 0L)
+                val baseline = runCatching { trafficStats(attempt) }.getOrNull() ?: (0L to 0L)
+                if (!isCurrentAttempt(attempt)) return@withLock
                 lastTrafficRx = baseline.first.coerceAtLeast(0L)
                 lastTrafficTx = baseline.second.coerceAtLeast(0L)
                 lastTrafficSampleElapsedMs = nowElapsed
@@ -1003,11 +1039,14 @@ class TunnelManager internal constructor(
             while (true) {
                 val interval = if (detailsExpanded && appForegrounded) 1_000L else 2_000L
                 delay(interval)
-                val (rx, tx) = runCatching { trafficStats() }.getOrDefault(0L to 0L)
+                val route = networkMonitor.routes.value
+                val (rx, tx) = runCatching { trafficStats(attempt) }.getOrNull() ?: continue
+                ensureActive()
                 tunnelMutex.withLock {
-                    if (!isCurrentAttempt(attempt) || _telemetry.value.connectionState != ConnectionState.CONNECTED ||
-                        !appForegrounded
+                    if (trafficStatsJob !== coroutineContext.job || !isCurrentAttempt(attempt) ||
+                        _telemetry.value.connectionState != ConnectionState.CONNECTED || !appForegrounded
                     ) return@launch
+                    if (route != networkMonitor.routes.value) return@withLock
                     val rxDelta = (rx - lastTrafficRx).coerceAtLeast(0L)
                     val txDelta = (tx - lastTrafficTx).coerceAtLeast(0L)
                     lastTrafficRx = rx
@@ -1154,38 +1193,49 @@ class TunnelManager internal constructor(
 
     internal fun onAlwaysOnStart(): Job? {
         if (isTunnelActiveOrConnecting()) return null
-        return scope.launch {
-            tunnelMutex.withLock {
-                if (isTunnelActiveOrConnecting()) return@withLock
-                intentionalDisconnect = false
-                synchronized(serviceLock) {
-                    if (serviceStartAttempt == NO_SERVICE) serviceStartAttempt = 0L
-                }
-                runCatching { repository.ensureMigrated() }
-                val settings = runCatching { repository.getSettings() }.getOrNull()
-                val allProfiles = runCatching { repository.getAllProfiles() }.getOrDefault(emptyList())
-                val subscriptions = runCatching { repository.getAllSubscriptions() }.getOrDefault(emptyList())
-                val country = ServerCountryResolver.normalizeCode(settings?.selectedCountryCode)
-                val plan = AutomaticServerSelector.buildPlan(
-                    allProfiles = allProfiles,
-                    subscriptions = subscriptions,
-                    manualConfigsEnabled = settings?.manualConfigsEnabledForConnection ?: false,
-                    selectedCountryCode = country,
-                    previousActiveId = settings?.activeProfileId,
-                    currentNetworkFingerprint = activeNetworkFingerprint()
-                )
-                val ordered = (plan as? AutomaticServerSelector.SelectionPlan.Candidates)?.ordered.orEmpty()
-                if (isTunnelActiveOrConnecting()) return@withLock
-                if (ordered.isEmpty()) {
-                    failConnection("No supported server is available")
-                } else {
-                    connectCandidates(ordered, country)
-                }
-            }
+        return scope.launch { startAlwaysOnIfIdle() }
+    }
+
+    internal suspend fun startAlwaysOnIfIdle(): Unit = tunnelMutex.withLock {
+        if (isTunnelActiveOrConnecting()) return@withLock
+        intentionalDisconnect = false
+        synchronized(serviceLock) {
+            if (serviceStartAttempt == NO_SERVICE) serviceStartAttempt = 0L
+        }
+        runCatching { repository.ensureMigrated() }
+        val settings = try {
+            repository.getConnectionSettings()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: RestoreReconciliationException) {
+            failConnection(checkNotNull(failure.message))
+            return@withLock
+        } catch (_: Exception) {
+            failConnection("Could not read settings")
+            return@withLock
+        }
+        val allProfiles = runCatching { repository.getAllProfiles() }.getOrDefault(emptyList())
+        val subscriptions = runCatching { repository.getAllSubscriptions() }.getOrDefault(emptyList())
+        val country = settings.selectedCountryCode
+        val plan = AutomaticServerSelector.buildPlan(
+            allProfiles = allProfiles,
+            subscriptions = subscriptions,
+            manualConfigsEnabled = settings.manualConfigsEnabledForConnection,
+            selectedCountryCode = country,
+            previousActiveId = settings.activeProfileId,
+            currentNetworkFingerprint = activeNetworkFingerprint()
+        )
+        val ordered = (plan as? AutomaticServerSelector.SelectionPlan.Candidates)?.ordered.orEmpty()
+        if (isTunnelActiveOrConnecting()) return@withLock
+        if (ordered.isEmpty()) {
+            failConnection("No supported server is available")
+        } else {
+            connectCandidates(ordered, country)
         }
     }
 
     companion object {
+        internal const val RESTORE_CONNECTED = "Disconnect before restoring a backup"
         private const val MAX_CONNECTION_ATTEMPTS = 5
         private const val MAX_RECOVERY_ATTEMPTS = 5
         private const val CONNECTION_TIMEOUT_MS = 25_000L

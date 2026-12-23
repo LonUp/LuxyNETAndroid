@@ -118,6 +118,12 @@
     <string name="sub_allowance_label">سهمیه</string>
     <string name="sub_expires_label">انقضا</string>
     <string name="sub_quota_not_reported">مصرف و انقضا گزارش نشده است</string>
+    <string name="sub_reported_usage">مصرف گزارش‌شده</string>
+    <string name="sub_no_expiry">بدون انقضا</string>
+    <string name="sub_refresh_schedule_value">به‌روزرسانی: %1$s</string>
+    <string name="sub_schedule_manual">دستی / خاموش</string>
+    <string name="sub_schedule_hourly">هر ساعت</string>
+    <string name="sub_schedule_hours">هر %1$s ساعت</string>
     <string name="sub_not_reported_group">%1$s گزارش نشده است</string>
     <string name="sub_expand_details_cd">نمایش جزئیات اشتراک</string>
     <string name="sub_collapse_details_cd">پنهان کردن جزئیات اشتراک</string>
@@ -150,7 +156,8 @@
     <string name="minimal_failover">در حال تغییر سرور…</string>
     <string name="details_title">جزئیات اتصال</string>
     <string name="details_ip">IP</string>
-    <string name="details_total">مجموع</string>
+    <string name="details_proxied_traffic">ترافیک عبوری از پراکسی</string>
+    <string name="locked_vault_endpoint">نشانی رمزگذاری‌شده</string>
     <string name="details_unknown">نامشخص</string>
     <string name="details_checking">در حال بررسی…</string>
     <string name="details_status_connecting">در حال اتصال…</string>

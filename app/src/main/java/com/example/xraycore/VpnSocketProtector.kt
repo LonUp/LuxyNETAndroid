@@ -5,6 +5,8 @@ import android.os.ParcelFileDescriptor
 import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
@@ -52,57 +54,35 @@ object VpnSocketProtector {
     fun protectDescriptor(pfd: ParcelFileDescriptor): Boolean = protectFd(pfd.fd)
 
     fun createProtectedSocketFactory(): SocketFactory = object : SocketFactory() {
-        private val delegate = getDefault()
-
-        @Throws(IOException::class)
         override fun createSocket(): Socket {
-            val s = delegate.createSocket()
-            protect(s)
-            return s
+            val socket = Socket(Proxy.NO_PROXY)
+            if (protect(socket)) return socket
+            socket.close()
+            throw IOException("Could not protect subscription socket")
         }
 
-        @Throws(IOException::class)
-        override fun createSocket(host: String, port: Int): Socket {
-            val s = delegate.createSocket()
-            protect(s)
-            s.connect(java.net.InetSocketAddress(host, port), 10_000)
-            return s
-        }
+        override fun createSocket(host: String, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
 
-        @Throws(IOException::class)
-        override fun createSocket(
-            host: String,
-            port: Int,
-            localHost: InetAddress,
-            localPort: Int
-        ): Socket {
-            val s = delegate.createSocket()
-            protect(s)
-            s.bind(java.net.InetSocketAddress(localHost, localPort))
-            s.connect(java.net.InetSocketAddress(host, port), 10_000)
-            return s
-        }
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
 
-        @Throws(IOException::class)
-        override fun createSocket(host: InetAddress, port: Int): Socket {
-            val s = delegate.createSocket()
-            protect(s)
-            s.connect(java.net.InetSocketAddress(host, port), 10_000)
-            return s
-        }
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
 
-        @Throws(IOException::class)
-        override fun createSocket(
-            address: InetAddress,
-            port: Int,
-            localAddress: InetAddress,
-            localPort: Int
-        ): Socket {
-            val s = delegate.createSocket()
-            protect(s)
-            s.bind(java.net.InetSocketAddress(localAddress, localPort))
-            s.connect(java.net.InetSocketAddress(address, port), 10_000)
-            return s
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
+
+        private fun connect(address: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+            val socket = createSocket()
+            try {
+                if (local != null) socket.bind(local)
+                socket.connect(address, 10_000)
+                return socket
+            } catch (failure: Exception) {
+                socket.close()
+                throw failure
+            }
         }
     }
 }

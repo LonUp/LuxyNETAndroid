@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.core.ExitCountryVerifier
+import com.example.core.SubscriptionFetcher
 import com.example.core.TunnelLeakChecker
 import com.example.core.VpnMode
 import com.example.core.VpnPosture
@@ -26,7 +27,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -200,6 +204,46 @@ class TunnelVerificationAndLeakTest {
         }
     }
 
+    @Test
+    fun subscriptionUsesTheAuthenticatedAttemptRatherThanTheDirectServer() = runBlocking {
+        val body = "socks://proxy.example.test:1080#Proxied"
+        FakeSocksDnsProxy(httpPort = server.port, httpReply = { output, _ ->
+            output.write("HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+        }).use { proxy ->
+            val url = server.url("/subscription").newBuilder().host("127.0.0.1").build().toString()
+            val result = SubscriptionFetcher.fetchSubscription(url, "sub", "Imported", endpoint = proxy.endpoint)
+            assertTrue(result.success)
+            assertEquals("proxy.example.test", result.report.nodes.single().address)
+            assertEquals(listOf("127.0.0.1" to server.port), proxy.destinations)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test
+    fun retiringTheAttemptCancelsAnInProgressFetchWithoutDirectRetry() = runBlocking {
+        val requested = CompletableDeferred<Unit>()
+        val disconnected = CompletableDeferred<Int>()
+        FakeSocksDnsProxy(httpPort = server.port, httpReply = { _, input ->
+            requested.complete(Unit)
+            disconnected.complete(input.read())
+        }).use { proxy ->
+            val url = server.url("/subscription").newBuilder().host("127.0.0.1").build().toString()
+            val pending = async {
+                SubscriptionFetcher.fetchSubscription(url, "sub", "Imported", endpoint = proxy.endpoint)
+            }
+            withTimeout(5_000) {
+                requested.await()
+                proxy.endpoint.retire()
+                val result = pending.await()
+                assertFalse(result.success)
+                assertEquals("VPN stopped during subscription refresh", result.error)
+                assertEquals(-1, disconnected.await())
+            }
+            assertEquals(1, proxy.destinations.size)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
 
     @Test
     fun parsesAndSumsOnlyProxyOutboundTrafficStats() {
@@ -220,7 +264,11 @@ class TunnelVerificationAndLeakTest {
     /** Minimal local SOCKS5 tunnel endpoint that emulates DNS-over-TCP without external networking. */
     private class FakeSocksDnsProxy(
         private val failPrimaryDns: Boolean = false,
-        private val closeDnsConnection: Boolean = false
+        private val closeDnsConnection: Boolean = false,
+        private val httpPort: Int = 8080,
+        private val httpReply: (DataOutputStream, DataInputStream) -> Unit = { output, _ ->
+            output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+        }
     ) : Closeable {
         val endpoint = VerificationEndpoint.allocate()
         private val listener = ServerSocket().apply {
@@ -298,10 +346,10 @@ class TunnelVerificationAndLeakTest {
             output.flush()
             handledConnections.add(Unit)
 
-            if (remotePort == 8080) {
+            if (remotePort == httpPort) {
                 val request = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                 while (!request.readLine().isNullOrEmpty()) Unit
-                output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+                httpReply(output, input)
                 return
             }
             if (closeDnsConnection) return

@@ -85,7 +85,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.core.CountryOption
 import com.example.core.ServerCountryResolver
@@ -118,21 +121,8 @@ fun LuxyVpnApp(
     val homeTelemetry by viewModel.homeTelemetry.collectAsStateWithLifecycle()
     val state = homeTelemetry.connectionState
     val activeNode = homeTelemetry.activeNode
-    val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
     val eligibleProfiles by viewModel.eligibleProfiles.collectAsStateWithLifecycle()
-    val connectionSources by viewModel.connectionSources.collectAsStateWithLifecycle()
-    val manualProfiles by viewModel.manualProfiles.collectAsStateWithLifecycle()
-    val manualCounts by viewModel.manualCounts.collectAsStateWithLifecycle()
-    val deletedBackups by viewModel.deletedBackups.collectAsStateWithLifecycle()
-    val lastDeletedBatch by viewModel.lastDeletedBatch.collectAsStateWithLifecycle()
-    val isRetesting by viewModel.isRetesting.collectAsStateWithLifecycle()
-    val retestProgress by viewModel.retestProgress.collectAsStateWithLifecycle()
     val sourceChangePendingReconnect by viewModel.sourceChangePendingReconnect.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val selectedCountryCode by viewModel.selectedCountryCode.collectAsStateWithLifecycle()
-    val smartCleanupPlan by viewModel.smartCleanupPlan.collectAsStateWithLifecycle()
-    val trashEntries by viewModel.trashEntries.collectAsStateWithLifecycle()
-    val detailsExpanded by viewModel.detailsExpanded.collectAsStateWithLifecycle()
     val importing by viewModel.isImporting.collectAsStateWithLifecycle()
     val selecting by viewModel.isSelectingFastestServer.collectAsStateWithLifecycle()
     val notice by viewModel.uiNotice.collectAsStateWithLifecycle()
@@ -143,40 +133,6 @@ fun LuxyVpnApp(
     val emptyClipboard = stringResource(R.string.minimal_empty_clipboard)
     var showSubscriptions by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = showSubscriptions) { showSubscriptions = false }
-    val availableCountries = remember(eligibleProfiles, locale) {
-        ServerCountryResolver.availableCountries(eligibleProfiles, locale)
-    }
-    val selectedCountry = remember(selectedCountryCode, availableCountries, locale) {
-        selectedCountryCode?.let { code ->
-            availableCountries.firstOrNull { it.code == code }
-                ?: ServerCountryResolver.optionForCode(code, locale)
-        }
-    }
-    val selectedCountryAvailable = remember(selectedCountryCode, eligibleProfiles) {
-        selectedCountryCode == null || eligibleProfiles.any { ServerCountryResolver.matches(it, selectedCountryCode) }
-    }
-    val eligibleForCountryCount = remember(eligibleProfiles, selectedCountryCode) {
-        if (selectedCountryCode == null) eligibleProfiles.size
-        else eligibleProfiles.count { ServerCountryResolver.matches(it, selectedCountryCode) }
-    }
-    val matchingCountsByCountry = remember(eligibleProfiles, availableCountries) {
-        availableCountries.associate { country ->
-            country.code to eligibleProfiles.count { ServerCountryResolver.matches(it, country.code) }
-        }
-    }
-    // Per-subscription eligible server counts, so a card never claims servers it cannot use.
-    val eligibleBySubscription = remember(eligibleProfiles) {
-        eligibleProfiles.mapNotNull { it.subscriptionId }.groupingBy { it }.eachCount()
-    }
-    val enabledSourceCount = remember(connectionSources) {
-        connectionSources.count { it.isEnabledForConnection }
-    }
-    val onImportClipboard: () -> Unit = {
-        // Read only in response to a tap, never when opening or resuming the app.
-        val text = clipboard.getText()?.text.orEmpty()
-        if (text.isBlank()) viewModel.showNotice(emptyClipboard)
-        else viewModel.importText(text)
-    }
     LaunchedEffect(notice, language) {
         val message = notice ?: return@LaunchedEffect
         snackbar.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
@@ -185,8 +141,24 @@ fun LuxyVpnApp(
 
     if (showSubscriptions) {
         val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
-        val pageEligibleCounts = remember(subscriptions, eligibleBySubscription) {
-            subscriptions.associate { it.id to eligibleBySubscription.getOrDefault(it.id, 0) }
+        val manualProfiles by viewModel.manualProfiles.collectAsStateWithLifecycle()
+        val manualCounts by viewModel.manualCounts.collectAsStateWithLifecycle()
+        val deletedBackups by viewModel.deletedBackups.collectAsStateWithLifecycle()
+        val lastDeletedBatch by viewModel.lastDeletedBatch.collectAsStateWithLifecycle()
+        val isRetesting by viewModel.isRetesting.collectAsStateWithLifecycle()
+        val retestProgress by viewModel.retestProgress.collectAsStateWithLifecycle()
+        val settings by viewModel.settings.collectAsStateWithLifecycle()
+        val smartCleanupPlan by viewModel.smartCleanupPlan.collectAsStateWithLifecycle()
+        val trashEntries by viewModel.trashEntries.collectAsStateWithLifecycle()
+        val networkFingerprint by viewModel.networkFingerprint.collectAsStateWithLifecycle()
+        val pageEligibleCounts = remember(subscriptions, eligibleProfiles) {
+            buildMap {
+                subscriptions.forEach { put(it.id, 0) }
+                for (profile in eligibleProfiles) {
+                    val id = profile.subscriptionId ?: continue
+                    put(id, getOrDefault(id, 0) + 1)
+                }
+            }
         }
         val connectedSubId = if (state == ConnectionState.CONNECTED &&
             activeNode != null &&
@@ -206,9 +178,15 @@ fun LuxyVpnApp(
             onSave = viewModel::saveSubscription,
             onDelete = viewModel::deleteSubscription,
             standaloneServerCount = manualCounts.total,
-            onImportClipboard = onImportClipboard,
+            onImportClipboard = {
+                val text = clipboard.getText()?.text.orEmpty()
+                if (text.isBlank()) viewModel.showNotice(emptyClipboard)
+                else viewModel.importText(text)
+            },
             onImportFile = onImportFile,
-            onAddSubscriptionUrl = viewModel::importSubscriptionUrl,
+            onAddSubscriptionUrl = { url, name, schedule ->
+                viewModel.importSubscriptionUrlAsync(url, name, schedule = schedule)
+            },
             manualConfigsEnabled = settings.manualConfigsEnabledForConnection,
             manualProfiles = manualProfiles,
             manualCounts = manualCounts,
@@ -242,14 +220,36 @@ fun LuxyVpnApp(
             onPermanentlyDeleteTrash = viewModel::permanentlyDeleteTrashEntries,
             onExportBackup = onExportBackup,
             onRequestRestoreBackup = onRequestRestoreBackup,
-            onDismissCleanupSuggestions = viewModel::dismissCleanupSuggestions
+            onDismissCleanupSuggestions = viewModel::dismissCleanupSuggestions,
+            networkFingerprint = networkFingerprint
         )
         return
     }
 
+    val selectedCountryCode by viewModel.selectedCountryCode.collectAsStateWithLifecycle()
+    val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
+    val connectionSources by viewModel.connectionSources.collectAsStateWithLifecycle()
+    val detailsExpanded by viewModel.detailsExpanded.collectAsStateWithLifecycle()
+    val matchingCountsByCountry = remember(eligibleProfiles) {
+        val now = System.currentTimeMillis()
+        buildMap<String, Int> {
+            for (profile in eligibleProfiles) {
+                val code = ServerCountryResolver.effectiveCountryCode(profile, now) ?: continue
+                put(code, getOrDefault(code, 0) + 1)
+            }
+        }
+    }
+    val availableCountries = remember(matchingCountsByCountry, locale) {
+        ServerCountryResolver.countryOptions(matchingCountsByCountry.keys, locale)
+    }
+    val selectedCountry = remember(selectedCountryCode, availableCountries, locale) {
+        selectedCountryCode?.let { code ->
+            availableCountries.firstOrNull { it.code == code } ?: ServerCountryResolver.optionForCode(code, locale)
+        }
+    }
     MinimalHome(
         state = state,
-        serverCount = eligibleForCountryCount,
+        serverCount = selectedCountryCode?.let { matchingCountsByCountry[it] ?: 0 } ?: eligibleProfiles.size,
         importing = importing,
         selecting = selecting,
         permissionPending = permissionPending,
@@ -259,10 +259,10 @@ fun LuxyVpnApp(
         selectedCountry = selectedCountry,
         availableCountries = availableCountries,
         countryCounts = matchingCountsByCountry,
-        selectedCountryAvailable = selectedCountryAvailable,
+        selectedCountryAvailable = selectedCountryCode == null || selectedCountryCode in matchingCountsByCountry,
         onSelectCountry = viewModel::selectCountry,
         onConfirmCountrySwitch = viewModel::switchCountryAndReconnect,
-        enabledSourceCount = enabledSourceCount,
+        enabledSourceCount = connectionSources.count { it.isEnabledForConnection },
         totalStoredCount = allProfiles.size,
         connectionSources = connectionSources,
         sourceChangePendingReconnect = sourceChangePendingReconnect,
@@ -840,8 +840,9 @@ private fun ConnectionDurationText(
     var nowElapsedMs by remember(connectedAtElapsedMs) {
         mutableLongStateOf(SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(connectedAtElapsedMs) {
-        if (connectedAtElapsedMs > 0L) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, connectedAtElapsedMs) {
+        if (connectedAtElapsedMs > 0L) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 nowElapsedMs = SystemClock.elapsedRealtime()
                 delay(1_000L)

@@ -127,7 +127,7 @@ class ConnectionDetailsAndCleanupUiTest {
 
         compose.onNodeWithText("IP").assertIsDisplayed()
         compose.onNodeWithText("🇳🇱 203.0.113.7").assertIsDisplayed()
-        compose.onNodeWithText("Total").assertIsDisplayed()
+         compose.onNodeWithText("Proxied traffic").assertIsDisplayed()
         compose.onNodeWithText("12.3 MB").assertIsDisplayed()
         compose.onNodeWithText("1.23 MB").assertIsDisplayed()
         listOf("Exit Country", "Uptime", "Download", "Upload", "Status").forEach {
@@ -178,7 +178,7 @@ class ConnectionDetailsAndCleanupUiTest {
                 currentTelemetry = connectedTelemetry().copy(connectionState = connectionState)
             }
             compose.onNodeWithText("IP").assertIsDisplayed()
-            compose.onNodeWithText("Total").assertIsDisplayed()
+             compose.onNodeWithText("Proxied traffic").assertIsDisplayed()
             compose.onAllNodesWithText("—").assertCountEquals(2)
             compose.onAllNodesWithText("203.0.113.7").assertCountEquals(0)
             compose.onAllNodesWithText("12.3 MB").assertCountEquals(0)
@@ -216,7 +216,7 @@ class ConnectionDetailsAndCleanupUiTest {
             compose.onNodeWithText(expectedIpValue).assertIsDisplayed()
             compose.onAllNodesWithText("203.0.113.7").assertCountEquals(0)
             compose.onAllNodesWithText("Verification failed").assertCountEquals(0)
-            compose.onNodeWithText("Total").assertIsDisplayed()
+             compose.onNodeWithText("Proxied traffic").assertIsDisplayed()
             compose.onNodeWithText("12.3 MB").assertIsDisplayed()
             compose.onNodeWithText("1.23 MB").assertIsDisplayed()
         }
@@ -233,7 +233,7 @@ class ConnectionDetailsAndCleanupUiTest {
         )
         compose.onNodeWithText("IP").assertIsDisplayed()
         compose.onNodeWithText("Unknown").assertIsDisplayed()
-        compose.onNodeWithText("Total").assertIsDisplayed()
+         compose.onNodeWithText("Proxied traffic").assertIsDisplayed()
         compose.onAllNodesWithText("Status").assertCountEquals(0)
     }
 
@@ -312,6 +312,29 @@ class ConnectionDetailsAndCleanupUiTest {
 
         assertEquals(2, moved?.size)
         assertEquals(setOf("d1", "d2"), moved?.map { it.profile.id }?.toSet())
+    }
+
+    @Test
+    fun smartCleanupPreviewHidesLockedEndpointInNamesReasonsAndEvidence() {
+        val secret = "locked-address.example.test"
+        val category = SmartCleanupCategory.DUPLICATES
+        val locked = profile("locked", "Locked $secret").copy(address = secret, isLocked = true)
+        val item = SmartCleanupItem(locked, category, reason = "Duplicate of $secret:443")
+        val plan = SmartCleanupPlan(listOf(SmartCleanupGroup(category, listOf(item), false)), 1)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            LuxyVpnTheme(MinimalTheme) {
+                SmartCleanupSheet(
+                    plan = plan, trashEntries = emptyList(), activeNodeId = null, language = "en", locale = Locale.US,
+                    onMoveToTrash = {}, onRestoreTrash = {}, onPermanentlyDeleteTrash = {}, onDismiss = {}
+                )
+            }
+        }
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("Preview").performClick()
+        compose.onNodeWithText("Locked Vault Endpoint", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(secret, substring = true).assertDoesNotExist()
     }
 
     @Test

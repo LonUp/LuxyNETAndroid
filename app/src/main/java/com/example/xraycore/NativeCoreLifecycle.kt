@@ -150,8 +150,10 @@ internal class NativeCoreLifecycle(
         return current?.let(::requestStop) ?: STOPPED
     }
 
-    fun tunnelCore(): NativeCore? = synchronized(startLock) {
-        owner?.takeIf { it.attempt != null && !it.stopRequested.isCompleted }?.core
+    fun tunnelCore(attempt: Long? = null): NativeCore? = synchronized(startLock) {
+        owner?.takeIf {
+            it.attempt != null && (attempt == null || it.attempt == attempt) && !it.stopRequested.isCompleted
+        }?.core
     }
 
     fun ownsTunnel(attempt: Long): Boolean = synchronized(startLock) {

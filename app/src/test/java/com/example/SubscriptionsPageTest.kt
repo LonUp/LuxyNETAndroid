@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.filter
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -28,6 +30,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -39,6 +42,10 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
+import com.example.core.SubscriptionRefreshSchedule
+import com.example.data.import.ImportSummary
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SubscriptionEntity
 import com.example.data.model.ManualConfigCounts
@@ -52,6 +59,7 @@ import com.example.ui.SubscriptionsPage
 import com.example.ui.theme.LuxyVpnTheme
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -81,6 +89,7 @@ class SubscriptionsPageTest {
     private var clipboardClicked = false
     private var fileClicked = false
     private var addedUrl: Pair<String, String>? = null
+    private var addedSchedule: SubscriptionRefreshSchedule? = null
     private var exportedPassphrase: String? = null
     private var restoreRequested = false
 
@@ -99,9 +108,11 @@ class SubscriptionsPageTest {
         connectedIsManual: Boolean = false,
         eligibleCounts: Map<String, Int> = emptyMap(),
         smartCleanupPlan: SmartCleanupPlan = SmartCleanupPlan(groups = emptyList(), totalSuggested = 0),
-        onToggleManualSource: (Boolean) -> Unit = {}
+        onToggleManualSource: (Boolean) -> Unit = {},
+        edit: suspend (SubscriptionRefreshSchedule) -> Result<Unit> = { Result.success(Unit) },
+        restoration: StateRestorationTester? = null
     ) {
-        compose.setContent {
+        val content: @Composable () -> Unit = {
             val baseConfiguration = LocalConfiguration.current
             val baseContext = LocalContext.current
             val config = remember(language, baseConfiguration) {
@@ -127,7 +138,10 @@ class SubscriptionsPageTest {
                         snackbar = remember { SnackbarHostState() },
                         onHome = { home = true },
                         onRefresh = { refreshed = it },
-                        onSave = { id, name, url -> saved = listOf(id, name, url) },
+                        onSave = { id, name, url, schedule ->
+                            saved = listOf(id, name, url)
+                            edit(schedule)
+                        },
                         onDelete = { deleted = it },
                         standaloneServerCount = standaloneServerCount,
                         manualConfigsEnabled = manualConfigsEnabled,
@@ -141,13 +155,18 @@ class SubscriptionsPageTest {
                         onToggleManualSource = onToggleManualSource,
                         onImportClipboard = { clipboardClicked = true },
                         onImportFile = { fileClicked = true },
-                        onAddSubscriptionUrl = { url, name -> addedUrl = url to name },
+                        onAddSubscriptionUrl = { url, name, schedule ->
+                            addedUrl = url to name
+                            addedSchedule = schedule
+                            ImportSummary(subscriptions = 1)
+                        },
                         onExportBackup = { exportedPassphrase = it },
                         onRequestRestoreBackup = { restoreRequested = true }
                     )
                 }
             }
         }
+        if (restoration == null) compose.setContent(content) else restoration.setContent(content)
     }
 
     private fun expandSubscriptionDetails(id: String = subscription.id) {
@@ -191,6 +210,66 @@ class SubscriptionsPageTest {
         compose.onNodeWithText("Subscription URL").performTextReplacement("https://example.org/new-token?x=123")
         compose.onNodeWithText("Save").performClick()
         compose.runOnIdle { assertEquals(listOf("plan", "Renamed plan", "https://example.org/new-token?x=123"), saved) }
+    }
+
+    @Test fun editKeepsDraftAndScheduleOnFailureAndClosesOnlyAfterSuccess() {
+        val firstSave = CompletableDeferred<Result<Unit>>()
+        val secondSave = CompletableDeferred<Result<Unit>>()
+        val attempts = mutableListOf<SubscriptionRefreshSchedule>()
+        render(edit = { schedule ->
+            attempts += schedule
+            if (attempts.size == 1) firstSave.await() else secondSave.await()
+        })
+        expandSubscriptionDetails()
+        compose.onNodeWithText("Edit").performScrollTo().performClick()
+        val draft = "https://example.test/duplicate"
+        compose.onNodeWithText("Subscription URL").performTextReplacement(draft)
+        compose.onNodeWithText("Refresh: Every 12 hours").performClick()
+        compose.onNodeWithText("Every 6 hours").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.onNodeWithText("Edit subscription").assertExists()
+        compose.runOnIdle { firstSave.complete(Result.failure(SubscriptionInputException(SubscriptionInputFailure.DUPLICATE_URL))) }
+        compose.onNodeWithText("Subscription URL already exists").assertExists()
+        compose.onNodeWithText(draft).assertExists()
+        compose.onNodeWithText("Refresh: Every 6 hours").assertExists()
+        compose.onNodeWithText("Save").performClick()
+        compose.onNodeWithText(draft).assertExists()
+        compose.runOnIdle { secondSave.complete(Result.success(Unit)) }
+        compose.onAllNodesWithText("Save").assertCountEquals(0)
+        compose.runOnIdle {
+            assertEquals(List(2) { SubscriptionRefreshSchedule.EVERY_6_HOURS }, attempts)
+        }
+    }
+
+    @Test fun subscriptionUrlDraftIsNotRestoredWithEditorState() {
+        val restoration = StateRestorationTester(compose)
+        render(restoration = restoration)
+        expandSubscriptionDetails()
+        compose.onNodeWithText("Edit").performScrollTo().performClick()
+        val draft = "https://example.test/volatile-edit-token"
+        compose.onNodeWithText("Subscription URL").performTextReplacement(draft)
+        compose.onNodeWithText(draft).assertExists()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onAllNodesWithText(draft).assertCountEquals(0)
+        compose.onNodeWithText(subscription.url).assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+
+        compose.onNodeWithContentDescription("Add configuration").performClick()
+        compose.onNodeWithText("Add subscription URL").performClick()
+        val newDraft = "https://example.test/volatile-add-token"
+        compose.onNodeWithText("Subscription URL").performTextReplacement(newDraft)
+        compose.onNodeWithText(newDraft).assertExists()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onAllNodesWithText(newDraft).assertCountEquals(0)
+        compose.onNodeWithText("Subscription URL").assertExists()
+    }
+
+    @Test fun explicitlyZeroUsageShowsBytesAndTheManualSchedule() {
+        render(subscriptions = listOf(subscription.copy(autoUpdateHours = 0, uploadBytes = 0, downloadBytes = 0)))
+        compose.onNodeWithText("Refresh: Manual / Off").assertIsDisplayed()
+        compose.onNodeWithText("Used").assertIsDisplayed()
+        compose.onNodeWithText("0 B", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithText("Usage and expiry not reported").assertCountEquals(0)
     }
 
     @Test fun deletingRequiresConfirmationAndCancelPreservesSubscription() {
@@ -237,8 +316,8 @@ class SubscriptionsPageTest {
             nodeCount = 10,
             uploadBytes = 1024L * 1024 * 1024,
             downloadBytes = 1024L * 1024 * 1024,
-            totalBytes = 0L,
-            expireAtEpochSec = 0L,
+            totalBytes = null,
+            expireAtEpochSec = null,
             lastUpdatedAt = 1_795_000_000_000L,
             lastStatus = "Updated"
         )
@@ -264,8 +343,8 @@ class SubscriptionsPageTest {
             name = "Allowance Plan",
             url = "https://example.com/sub",
             nodeCount = 5,
-            uploadBytes = 0L,
-            downloadBytes = 0L,
+            uploadBytes = null,
+            downloadBytes = null,
             totalBytes = 10L * 1024 * 1024 * 1024,
             expireAtEpochSec = (System.currentTimeMillis() / 1000L) + 86_400L * 10,
             lastUpdatedAt = 1_795_000_000_000L,
@@ -391,14 +470,20 @@ class SubscriptionsPageTest {
 
         compose.onNodeWithText("Subscription URL").performTextReplacement("https://example.com/sub?token=1")
         compose.onNodeWithText("Name (optional)").performTextReplacement("Work")
+        compose.onNode(hasText("Refresh: Every 12 hours") and hasClickAction()).performClick()
+        compose.onNodeWithText("Every hour").performClick()
         compose.onNodeWithText("Add").performClick()
-        compose.runOnIdle { assertEquals("https://example.com/sub?token=1" to "Work", addedUrl) }
+        compose.runOnIdle {
+            assertEquals("https://example.com/sub?token=1" to "Work", addedUrl)
+            assertEquals(SubscriptionRefreshSchedule.HOURLY, addedSchedule)
+        }
     }
 
     @Test fun largePersianLongNameKeepsActionsReachableAndUnknownHonest() {
         val name = "اشتراک شخصی با نام بسیار طولانی برای بررسی نمایش خوانا و دسترسی به همهٔ گزینه‌ها"
         render(subscriptions = listOf(subscription.copy(name = name)), language = "fa", fontScale = 1.8f)
         compose.onNodeWithText(name).assertIsDisplayed()
+        compose.onNodeWithText("به‌روزرسانی: هر ۱۲ ساعت").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("مصرف و انقضا گزارش نشده است").performScrollTo().assertIsDisplayed()
         screenshot("subscriptions-fa-large")
         expandSubscriptionDetails()
@@ -484,7 +569,7 @@ class SubscriptionsPageTest {
                     snackbar = remember { SnackbarHostState() },
                     onHome = {},
                     onRefresh = {},
-                    onSave = { _, _, _ -> },
+                     onSave = { _, _, _, _ -> Result.success(Unit) },
                     onDelete = {},
                     manualProfiles = profiles,
                     manualCounts = ManualConfigCounts(total = profiles.size),
@@ -570,7 +655,7 @@ class SubscriptionsPageTest {
                     snackbar = remember { SnackbarHostState() },
                     onHome = {},
                     onRefresh = {},
-                    onSave = { _, _, _ -> },
+                     onSave = { _, _, _, _ -> Result.success(Unit) },
                     onDelete = {},
                     standaloneServerCount = 2,
                     connectedIsManual = connectedManual
@@ -597,7 +682,7 @@ class SubscriptionsPageTest {
                     snackbar = remember { SnackbarHostState() },
                     onHome = {},
                     onRefresh = {},
-                    onSave = { _, _, _ -> },
+                     onSave = { _, _, _, _ -> Result.success(Unit) },
                     onDelete = {},
                     connectedSubscriptionId = connectedId,
                     manualConfigsEnabled = false

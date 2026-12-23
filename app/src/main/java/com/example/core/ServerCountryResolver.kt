@@ -366,11 +366,11 @@ object ServerCountryResolver {
     fun availableCountries(
         profiles: List<ServerProfileEntity>,
         locale: Locale = Locale.getDefault()
-    ): List<CountryOption> {
+    ): List<CountryOption> = countryOptions(profiles.mapNotNullTo(HashSet()) { effectiveCountryCode(it) }, locale)
+
+    internal fun countryOptions(codes: Set<String>, locale: Locale): List<CountryOption> {
         val collator = Collator.getInstance(locale).apply { strength = Collator.PRIMARY }
-        return profiles.asSequence()
-            .mapNotNull { effectiveCountryCode(it) }
-            .distinct()
+        return codes.asSequence()
             .mapNotNull { optionForCode(it, locale) }
             .sortedWith { a, b ->
                 val cmp = collator.compare(a.name, b.name)
