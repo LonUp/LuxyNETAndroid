@@ -321,7 +321,7 @@ class ViewModelIntegrationTest {
         }
         val viewModel = LuxyVpnViewModel(app)
         val passphrase = "integration backup passphrase"
-        val backup = viewModel.exportEncryptedBackup(passphrase).getOrThrow()
+        val backup = viewModel.exportEncryptedBackup(passphrase).getOrThrow().document
         assertTrue(backup.isNotBlank())
 
         withContext(Dispatchers.IO) {
@@ -350,7 +350,7 @@ class ViewModelIntegrationTest {
         }
         val viewModel = LuxyVpnViewModel(app)
         val passphrase = "restore from document"
-        val backup = viewModel.exportEncryptedBackup(passphrase).getOrThrow()
+        val backup = viewModel.exportEncryptedBackup(passphrase).getOrThrow().document
         withContext(Dispatchers.IO) {
             repository.deleteProfile(original.id)
             repository.updateSettings { it.copy(language = "fa") }

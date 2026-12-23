@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.LuxyVpnApplication
 import com.example.BuildConfig
 import com.example.core.AutomaticServerSelector
+import com.example.core.BackupExport
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.ConfigurationHealthTracker
@@ -644,7 +645,7 @@ class LuxyVpnViewModel internal constructor(
             }
         }
     }
-    suspend fun exportEncryptedBackup(passphrase: String): Result<String> =
+    suspend fun exportEncryptedBackup(passphrase: String): Result<BackupExport> =
         BackupRepositoryHelper.exportBackup(
             db = app.database,
             dataStore = app.settingsDataStore,
@@ -692,11 +693,16 @@ class LuxyVpnViewModel internal constructor(
     fun exportBackupToUri(uri: Uri, passphrase: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val rawBackup = exportEncryptedBackup(passphrase).getOrThrow()
+                val backup = exportEncryptedBackup(passphrase).getOrThrow()
                 app.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use {
-                    it.write(rawBackup)
+                    it.write(backup.document)
                 } ?: error("Could not open backup destination")
-                showNotice("Backup exported")
+                val notice = if (backup.skippedProfiles > 0 || backup.skippedSubscriptions > 0) {
+                    "Backup exported; skipped ${backup.skippedProfiles} configuration(s) and ${backup.skippedSubscriptions} subscription(s)"
+                } else {
+                    "Backup exported"
+                }
+                showNotice(notice)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

@@ -15,7 +15,6 @@ import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Subscription-owned profile preferences saved separately from the subscription's transient nodes. */
 data class SubscriptionNodePreference(
@@ -44,6 +43,12 @@ data class BackupPayload(
     val settings: BackupSettings
 )
 
+data class BackupExport(
+    val document: String,
+    val skippedProfiles: Int,
+    val skippedSubscriptions: Int
+)
+
 /** Versioned, authenticated encryption for portable app configuration backups. */
 object LuxyBackupManager {
     const val CURRENT_VERSION = 1
@@ -65,11 +70,14 @@ object LuxyBackupManager {
         subscriptions: List<SubscriptionEntity>,
         settings: StabilitySettings,
         appVersion: String
-    ): Result<String> = runCatching {
+    ): Result<BackupExport> = runCatching {
         require(passphrase.length >= 6) { "Passphrase must contain at least 6 characters" }
 
-        val manualProfiles = profiles.filter {
-            it.sourceType == SourceType.MANUAL.name || it.sourceType == SourceType.LEGACY_UNCLASSIFIED.name
+        val manualCandidates = profiles.filter { isManualSource(it.sourceType) }
+        val manualProfiles = manualCandidates.map(ProtocolGuardrails::sanitizeProfileForSave)
+            .filter(::isPortableProfile)
+        val portableSubscriptions = subscriptions.filter {
+            isValidId(it.id) && SubscriptionUrlPolicy.rejection(it.url) == null
         }
         val exportedIds = manualProfiles.mapTo(HashSet()) { it.id }
         val settingsJson = JSONObject().apply {
@@ -80,16 +88,15 @@ object LuxyBackupManager {
             settings.activeProfileId?.takeIf { it in exportedIds }?.let { put("activeProfileId", it) }
         }
 
-        val subscriptionIds = subscriptions.mapTo(HashSet(subscriptions.size)) { it.id }
-        val subscriptionProfileIdentities = profiles.asSequence()
-            .filter {
-                it.sourceType == SourceType.SUBSCRIPTION.name &&
-                    it.subscriptionId != null && it.subscriptionId in subscriptionIds
-            }
+        val subscriptionIds = portableSubscriptions.mapTo(HashSet()) { it.id }
+        val subscriptionProfiles = profiles.filter {
+            it.sourceType == SourceType.SUBSCRIPTION.name && it.subscriptionId in subscriptionIds
+        }
+        val subscriptionProfileIdentities = subscriptionProfiles.asSequence()
             .map { it.subscriptionId!! to it.canonicalFingerprint.ifBlank { ConfigFingerprint.compute(it) } }
             .toHashSet()
         val preferencesByIdentity = LinkedHashMap<Pair<String, String>, SubscriptionNodePreference>()
-        subscriptions.forEach { subscription ->
+        portableSubscriptions.forEach { subscription ->
             decodePendingNodePreferences(subscription).forEach { preference ->
                 val identity = preference.subscriptionId to preference.canonicalFingerprint
                 if (identity !in subscriptionProfileIdentities) {
@@ -97,11 +104,8 @@ object LuxyBackupManager {
                 }
             }
         }
-        profiles.asSequence()
-            .filter {
-                it.sourceType == SourceType.SUBSCRIPTION.name &&
-                    it.subscriptionId != null && it.subscriptionId in subscriptionIds
-            }
+        subscriptionProfiles.asSequence()
+            .filter(ClientPolicy::isSupported)
             .filter { !it.isEnabled || it.isPinned || it.manualCountryCode != null }
             .forEach { profile ->
                 val preference = SubscriptionNodePreference(
@@ -117,7 +121,7 @@ object LuxyBackupManager {
 
         val data = JSONObject().apply {
             put("manualProfiles", JSONArray().apply { manualProfiles.forEach { put(profileJson(it)) } })
-            put("subscriptions", JSONArray().apply { subscriptions.forEach { put(subscriptionJson(it)) } })
+            put("subscriptions", JSONArray().apply { portableSubscriptions.forEach { put(subscriptionJson(it)) } })
             put("subscriptionNodePreferences", JSONArray().apply { preferences.forEach { put(preferenceJson(it)) } })
             put("settings", settingsJson)
         }
@@ -158,7 +162,11 @@ object LuxyBackupManager {
             put("ciphertext", encodeBase64Url(ciphertext))
         }.toString()
         require(ImportInput.isWithinLimit(rawBackup)) { ImportInput.TOO_LARGE }
-        rawBackup
+        BackupExport(
+            document = rawBackup,
+            skippedProfiles = manualCandidates.size - manualProfiles.size,
+            skippedSubscriptions = subscriptions.size - portableSubscriptions.size
+        )
     }
 
     fun importEncryptedBackup(rawBackup: String, passphrase: String): Result<BackupPayload> = runCatching {
@@ -167,7 +175,7 @@ object LuxyBackupManager {
         val envelope = JSONObject(rawBackup)
         require(envelope.getString("format") == FORMAT) { "Unsupported backup format" }
         val envelopeVersion = envelope.getInt("version")
-        require(envelopeVersion in 1..CURRENT_VERSION) { "Unsupported backup version" }
+        require(envelopeVersion == CURRENT_VERSION) { "Unsupported backup version" }
         require(envelope.getString("kdf") == KDF) { "Unsupported backup key derivation" }
         require(envelope.getInt("iterations") == ITERATIONS) { "Unsupported backup key derivation parameters" }
         require(envelope.getString("cipher") == CIPHER_NAME) { "Unsupported backup cipher" }
@@ -192,7 +200,7 @@ object LuxyBackupManager {
         }
         require(payload.getString("format") == FORMAT) { "Unsupported backup payload" }
         val payloadVersion = payload.getInt("version")
-        require(payloadVersion in 1..CURRENT_VERSION && payloadVersion == envelopeVersion) {
+        require(payloadVersion == CURRENT_VERSION) {
             "Unsupported backup payload version"
         }
 
@@ -218,7 +226,7 @@ object LuxyBackupManager {
                 val raw = manualProfilesJson.getJSONObject(index)
                 val profile = parseProfile(raw)
                 val sanitized = ProtocolGuardrails.sanitizeProfileForSave(profile)
-                require(ClientPolicy.isSupported(sanitized)) { "Backup contains an unsupported profile" }
+                require(isPortableProfile(sanitized)) { "Backup contains an unsupported profile" }
                 add(sanitized)
             }
         }
@@ -245,6 +253,16 @@ object LuxyBackupManager {
 
     private fun deriveKey(passphrase: String, salt: ByteArray): SecretKeySpec =
         BackupKeyDerivation.aes256(passphrase, salt, ITERATIONS)
+
+    private fun isManualSource(source: String): Boolean =
+        source == SourceType.MANUAL.name || source == SourceType.LEGACY_UNCLASSIFIED.name
+
+    private fun isValidId(id: String): Boolean = id.isNotBlank() && id.length <= 256
+
+    // A profile with a vault deadline could become un-restorable after export.
+    private fun isPortableProfile(profile: ServerProfileEntity): Boolean =
+        isValidId(profile.id) && !(profile.isLocked && profile.vaultExpiresAtMs != null) &&
+            ClientPolicy.isSupported(profile)
 
     private fun profileJson(profile: ServerProfileEntity): JSONObject = JSONObject().apply {
         put("id", profile.id)
@@ -334,11 +352,9 @@ object LuxyBackupManager {
 
     private fun parseProfile(json: JSONObject): ServerProfileEntity {
         val sourceType = json.requiredString("sourceType")
-        require(sourceType == SourceType.MANUAL.name || sourceType == SourceType.LEGACY_UNCLASSIFIED.name) {
-            "Backup contains a non-manual profile"
-        }
+        require(isManualSource(sourceType)) { "Backup contains a non-manual profile" }
         val parsed = ServerProfileEntity(
-            id = json.requiredString("id").also { require(it.isNotBlank() && it.length <= 256) },
+            id = json.requiredString("id").also { require(isValidId(it)) },
             name = json.requiredString("name"),
             protocol = json.requiredString("protocol"),
             address = json.requiredString("address"),
@@ -393,10 +409,10 @@ object LuxyBackupManager {
     }
 
     private fun parseSubscription(json: JSONObject): SubscriptionEntity {
-        val url = json.requiredString("url")
-        require(url.toHttpUrlOrNull() != null) { "Backup contains an invalid subscription URL" }
+        val url = json.requiredString("url").trim()
+        SubscriptionUrlPolicy.rejection(url)?.let { throw IllegalArgumentException(it) }
         return SubscriptionEntity(
-            id = json.requiredString("id").also { require(it.isNotBlank() && it.length <= 256) },
+            id = json.requiredString("id").also { require(isValidId(it)) },
             name = json.requiredString("name"),
             url = url,
             autoUpdateHours = json.requiredInt("autoUpdateHours"),

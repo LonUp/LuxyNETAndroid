@@ -94,6 +94,7 @@ object UiText {
     private val movedTrashCount = Regex("^Moved (\\d+) configuration\\(s\\) to Trash(?:; active server kept)?$")
     private val permDeletedCount = Regex("^Permanently deleted (\\d+) configuration\\(s\\)$")
     private val backupRestoredSummary = Regex("^Restored (\\d+) configuration\\(s\\) and (\\d+) subscription\\(s\\)$")
+    private val backupExportedSummary = Regex("^Backup exported; skipped (\\d+) configuration\\(s\\) and (\\d+) subscription\\(s\\)$")
     private val badLink = Regex("^Line (\\d+): malformed or unsupported stable Xray link$")
     private val badOutbound = Regex("^Outbound (\\d+): expected an Xray outbound object$")
     private val badConfig = Regex("^Config (\\d+): expected an Xray object$")
@@ -139,6 +140,9 @@ object UiText {
             return "${it.groupValues[1]} پیکربندی نگه داشته شد"
         }
         backupRestoredSummary.matchEntire(text)?.let { return "${it.groupValues[1]} پیکربندی و ${it.groupValues[2]} اشتراک بازیابی شد" }
+        backupExportedSummary.matchEntire(text)?.let {
+            return "نسخهٔ پشتیبان ذخیره شد؛ ${it.groupValues[1]} پیکربندی و ${it.groupValues[2]} اشتراک در آن قرار نگرفت"
+        }
         rejected.matchEntire(text)?.let { return "${it.groupValues[1]} مورد پذیرفته نشد: ${segment(it.groupValues[2])}" }
         badLink.matchEntire(text)?.let { return "خط ${it.groupValues[1]}: لینک Xray نامعتبر یا پشتیبانی‌نشده است" }
         badOutbound.matchEntire(text)?.let { return "خروجی ${it.groupValues[1]}: ساختار خروجی Xray معتبر نیست" }

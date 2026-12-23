@@ -24,4 +24,13 @@ class MinimalNoticesTest {
         assertFalse(translated.contains("Check"))
         assertFalse(translated.any { it in '0'..'9' })
     }
+
+    @Test fun backupExportReportsBothOmittedCountsInPersian() {
+        val input = "Backup exported; skipped 2 configuration(s) and 1 subscription(s)"
+        assertEquals(
+            "نسخهٔ پشتیبان ذخیره شد؛ ۲ پیکربندی و ۱ اشتراک در آن قرار نگرفت",
+            UiText.translate("fa", input)
+        )
+        assertEquals(input, UiText.translate("en", input))
+    }
 }

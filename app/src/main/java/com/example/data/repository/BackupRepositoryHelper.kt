@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import androidx.room.withTransaction
+import com.example.core.BackupExport
+import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.CountryDetector
 import com.example.core.LuxyBackupManager
@@ -33,7 +35,7 @@ object BackupRepositoryHelper {
         dataStore: SettingsDataStore,
         passphrase: String,
         appVersion: String
-    ): Result<String> = captureCancellable {
+    ): Result<BackupExport> = captureCancellable {
         val settings = dataStore.settingsFlow.first()
         val (profiles, subscriptions) = db.withTransaction {
             db.serverProfileDao().getAll() to db.subscriptionDao().getAll()
@@ -96,7 +98,7 @@ object BackupRepositoryHelper {
                     val inserted = SubscriptionEntity(
                         id = id,
                         name = backupSubscription.name,
-                        url = backupSubscription.url,
+                        url = normalizedUrl,
                         autoUpdateHours = backupSubscription.autoUpdateHours,
                         createdAt = backupSubscription.createdAt,
                         profileTitle = backupSubscription.profileTitle,
@@ -117,6 +119,7 @@ object BackupRepositoryHelper {
             val existingManualByFingerprint = LinkedHashMap<String, ServerProfileEntity>()
             currentProfiles.asSequence()
                 .filter { it.sourceType == SourceType.MANUAL.name || it.sourceType == SourceType.LEGACY_UNCLASSIFIED.name }
+                .filter(ClientPolicy::isSupported)
                 .forEach { profile ->
                     existingManualByFingerprint.putIfAbsent(fingerprint(profile), profile)
                 }

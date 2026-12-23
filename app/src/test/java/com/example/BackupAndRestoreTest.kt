@@ -18,6 +18,7 @@ import com.example.data.repository.BackupRepositoryHelper
 import com.example.data.repository.LuxyVpnRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -28,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -86,7 +88,7 @@ class BackupAndRestoreTest {
             subscriptions = listOf(subscription),
             settings = StabilitySettings(),
             appVersion = "test"
-        ).getOrThrow()
+        ).getOrThrow().document
 
         listOf(
             profile.uuidOrPassword,
@@ -167,7 +169,7 @@ class BackupAndRestoreTest {
         }
 
         val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "backup passphrase", "1.2.3")
-            .getOrThrow()
+            .getOrThrow().document
         dataStore.updateSettings { StabilitySettings() }
         // A fetched subscription node may already exist while a subscription is being restored.
         targetDb.serverProfileDao().upsert(
@@ -230,7 +232,7 @@ class BackupAndRestoreTest {
             dataStore,
             "backup passphrase",
             "test"
-        ).getOrThrow()
+        ).getOrThrow().document
 
         BackupRepositoryHelper.restoreBackup(targetDb, dataStore, backup, "backup passphrase").getOrThrow()
 
@@ -251,7 +253,7 @@ class BackupAndRestoreTest {
             dataStore,
             "backup passphrase",
             "test"
-        ).getOrThrow()
+        ).getOrThrow().document
         val reExportedPreferences = LuxyBackupManager
             .importEncryptedBackup(reExported, "backup passphrase")
             .getOrThrow()
@@ -311,7 +313,7 @@ class BackupAndRestoreTest {
             subscriptions = listOf(subscription),
             settings = StabilitySettings(),
             appVersion = "test"
-        ).getOrThrow()
+        ).getOrThrow().document
         val preference = LuxyBackupManager.importEncryptedBackup(backup, "backup passphrase")
             .getOrThrow()
             .subscriptionNodePreferences
@@ -331,7 +333,8 @@ class BackupAndRestoreTest {
         sourceDb.subscriptionDao().upsert(
             SubscriptionEntity(id = "protected-sub", name = "Feed", url = "https://example.org/sub")
         )
-        val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "right passphrase", "test").getOrThrow()
+        val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "right passphrase", "test")
+            .getOrThrow().document
         targetDb.serverProfileDao().upsert(realityProfile().copy(id = "keep-me"))
         val beforeProfiles = targetDb.serverProfileDao().getAll()
         val beforeSubscriptions = targetDb.subscriptionDao().getAll()
@@ -370,7 +373,8 @@ class BackupAndRestoreTest {
         )
         sourceDb.serverProfileDao().upsert(backupProfile)
         sourceDb.subscriptionDao().upsert(backupSubscription)
-        val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "stable passphrase", "test").getOrThrow()
+        val backup = BackupRepositoryHelper.exportBackup(sourceDb, dataStore, "stable passphrase", "test")
+            .getOrThrow().document
 
         val existingProfile = backupProfile.copy(id = "existing-profile-id", isEnabled = true, isPinned = false)
         val existingSubscription = SubscriptionEntity(
@@ -424,6 +428,71 @@ class BackupAndRestoreTest {
         )
 
         assertEquals(com.example.core.ImportInput.TOO_LARGE, result.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun mixedLibraryRoundTripsAndReportsOmittedProfilesAndSubscriptions() = runBlocking {
+        val source = newDatabase()
+        val target = newDatabase()
+        val valid = realityProfile()
+        val unsupported = valid.copy(id = "unsupported", protocol = "HYSTERIA2")
+        val expiring = valid.copy(id = "expiring", isLocked = true, vaultExpiresAtMs = Long.MAX_VALUE)
+        val local = SubscriptionEntity(id = "local", name = "Local", url = "http://[::1]:8080/feed")
+        source.serverProfileDao().upsertAll(listOf(valid, unsupported, expiring))
+        source.subscriptionDao().upsert(local)
+        source.subscriptionDao().upsert(local.copy(id = "public", url = "http://feed.example/sub"))
+        dataStore.updateSettings { it.copy(activeProfileId = unsupported.id) }
+
+        val backup = BackupRepositoryHelper.exportBackup(source, dataStore, "backup passphrase", "test").getOrThrow()
+        assertEquals(2, backup.skippedProfiles)
+        assertEquals(1, backup.skippedSubscriptions)
+        val payload = LuxyBackupManager.importEncryptedBackup(backup.document, "backup passphrase").getOrThrow()
+        assertEquals(null, payload.settings.activeProfileId)
+
+        dataStore.updateSettings { StabilitySettings() }
+        val restored = BackupRepositoryHelper.restoreBackup(target, dataStore, backup.document, "backup passphrase")
+            .getOrThrow()
+        assertEquals(1, restored.restoredProfiles)
+        assertEquals(1, restored.restoredSubscriptions)
+        assertEquals(valid.id, target.serverProfileDao().getAll().single().id)
+        assertEquals(local.url, target.subscriptionDao().getAll().single().url)
+        assertEquals(3, source.serverProfileDao().getAll().size)
+    }
+
+    @Test
+    fun restoreRejectsPublicHttpInAnOtherwiseValidBackupBeforeWriting() = runBlocking {
+        val target = newDatabase()
+        val passphrase = "backup passphrase"
+        val backup = LuxyBackupManager.exportEncryptedBackup(
+            passphrase, listOf(realityProfile()),
+            listOf(SubscriptionEntity(id = "feed", name = "Feed", url = "https://feed.example/sub")),
+            StabilitySettings(language = "en"), "test"
+        ).getOrThrow()
+        val envelope = JSONObject(backup.document)
+        val payload = decryptPayload(envelope, passphrase)
+        payload.getJSONArray("subscriptions").getJSONObject(0).put("url", "http://feed.example/sub")
+        val body = JSONObject()
+        for (field in listOf("manualProfiles", "subscriptions", "subscriptionNodePreferences", "settings")) {
+            body.put(field, payload.get(field))
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical(body).toByteArray(Charsets.UTF_8))
+        payload.put("payloadSha256", digest.joinToString("") { "%02x".format(it) })
+        val settingsBefore = dataStore.settingsFlow.first()
+
+        val result = BackupRepositoryHelper.restoreBackup(target, dataStore, encryptPayload(envelope, payload, passphrase), passphrase)
+        assertEquals("Subscription URL must use HTTPS", result.exceptionOrNull()?.message)
+        assertTrue(target.serverProfileDao().getAll().isEmpty())
+        assertTrue(target.subscriptionDao().getAll().isEmpty())
+        assertEquals(settingsBefore, dataStore.settingsFlow.first())
+    }
+
+    private fun canonical(value: Any): String = when (value) {
+        is JSONObject -> value.keys().asSequence().sorted().joinToString(",", "{", "}") { key ->
+            "${JSONObject.quote(key)}:${canonical(value.get(key))}"
+        }
+        is JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonical(value.get(it)) }
+        is String -> JSONObject.quote(value)
+        else -> value.toString()
     }
 
     private fun newDatabase(): LuxyVpnDatabase = Room.inMemoryDatabaseBuilder(
