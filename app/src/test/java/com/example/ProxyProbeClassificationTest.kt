@@ -5,14 +5,19 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.core.connectivityFailureOutcome
 import com.example.data.model.ErrorCategory
 import com.example.xraycore.ConnectivityCheckResult
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -55,31 +60,41 @@ class ProxyProbeClassificationTest {
     }
 
     @Test
-    fun `measure dispatcher is a bounded daemon pool`() = kotlinx.coroutines.test.runTest {
+    fun `measure dispatcher is a bounded daemon pool`() = runBlocking {
         val dispatcher = com.example.core.XrayServerProbe(
             ApplicationProvider.getApplicationContext(),
             isVpnActive = { false }
-        ).measureDispatcher
+        ).measureDispatcher as ExecutorCoroutineDispatcher
+        val executor = dispatcher.executor as ThreadPoolExecutor
 
-        // The pool must be bounded: with all three tasks parked before their first
-        // progress point, only the pool's two workers can have started them.
-        val started = java.util.concurrent.CompletableFuture<Unit>()
-        val running = java.util.concurrent.CountDownLatch(2)
-        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val work = (1..3).map { index ->
+        val workersOccupied = CountDownLatch(2)
+        val releaseFirst = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val thirdStarted = CountDownLatch(1)
+        val blockedWorkers = listOf(releaseFirst, releaseSecond).map { release ->
             async(dispatcher) {
-                if (index <= 2) {
-                    started.complete(Unit)
-                    running.countDown()
-                    gate.await()
-                }
-                index
+                workersOccupied.countDown()
+                // Native measurement blocks a thread; a suspending await would free the worker.
+                release.await()
+                Thread.currentThread().isDaemon
             }
         }
-        started.get(2, java.util.concurrent.TimeUnit.SECONDS)
-        delay(300)
-        assertEquals("third task must still be queued behind 2 workers", 0, running.count)
-        gate.complete(Unit)
-        assertEquals(listOf(1, 2, 3), work.map { it.await() })
+        try {
+            assertTrue("Two workers must be occupied", workersOccupied.await(5, TimeUnit.SECONDS))
+            val third = async(dispatcher) {
+                thirdStarted.countDown()
+                Thread.currentThread().isDaemon
+            }
+            assertEquals("Third task must be queued behind the two occupied workers", 1, executor.queue.size)
+            assertEquals("Third task must not have entered", 1L, thirdStarted.count)
+
+            releaseFirst.countDown()
+            assertTrue("Third task must start once one slot frees", thirdStarted.await(5, TimeUnit.SECONDS))
+            assertTrue("Third task must run on a daemon", third.await())
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
+        }
+        assertTrue("Both occupied workers must be daemons", blockedWorkers.map { it.await() }.all { it })
     }
 }

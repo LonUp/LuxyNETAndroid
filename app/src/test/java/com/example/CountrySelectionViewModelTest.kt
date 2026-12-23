@@ -142,8 +142,8 @@ class CountrySelectionViewModelTest {
     @Test
     fun failedReconnectReportsFailureWithoutFalselyReportingConnected() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<LuxyVpnApplication>()
-        val de1 = profile("de1", "🇩🇪 Germany 1")
-        val de2 = profile("de2", "🇩🇪 Germany 2")
+        val de1 = profile("de1", "🇩🇪 Germany 1").copy(createdAt = 2L)
+        val de2 = profile("de2", "🇩🇪 Germany 2").copy(createdAt = 1L)
         val us1 = profile("us1", "🇺🇸 US 1")
         withContext(Dispatchers.IO) {
             app.repository.saveProfiles(listOf(us1, de1, de2))
