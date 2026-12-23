@@ -384,7 +384,7 @@ object ProxyUriParser {
     fun toShareUri(profile: ServerProfileEntity): String {
         val protocol = ProxyProtocol.parse(profile.protocol)
         require(ClientPolicy.isSupported(profile)) { "This profile is not supported by the stable Xray client" }
-        if (profile.rawUri.isNotBlank()) return profile.rawUri
+        if (protocol != ProxyProtocol.SOCKS && profile.rawUri.isNotBlank()) return profile.rawUri
         val remark = urlEncode(profile.name)
 
         return when (protocol) {
@@ -450,7 +450,19 @@ object ProxyUriParser {
             }
             ProxyProtocol.SOCKS -> {
                 val userPart = if (profile.uuidOrPassword.isNotBlank()) "${urlEncode(profile.uuidOrPassword)}@" else ""
-                "socks://$userPart${formatHost(profile.address)}:${profile.port}#$remark"
+                val parameters = buildList {
+                    if (SecurityType.parse(profile.security) == SecurityType.TLS) add("security=tls")
+                    if (profile.sni.isNotBlank()) add("sni=${urlEncode(profile.sni)}")
+                    if (profile.fingerprint.isNotBlank()) add("fp=${urlEncode(profile.fingerprint)}")
+                }
+                val query = if (parameters.isEmpty()) "" else parameters.joinToString("&", prefix = "?")
+                val uri = "socks://$userPart${formatHost(profile.address)}:${profile.port}$query#$remark"
+                val parsed = parseSingleProxyUri(uri)
+                // JSON can express options the SOCKS URI format cannot represent (e.g. ALPN).
+                require(parsed != null && ConfigFingerprint.compute(parsed) == ConfigFingerprint.compute(profile)) {
+                    "This SOCKS configuration cannot be represented losslessly as a share link"
+                }
+                uri
             }
             else -> error("This protocol is not supported by the stable Xray client")
         }

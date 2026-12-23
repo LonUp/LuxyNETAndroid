@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -49,6 +50,41 @@ class ConfigLabTest {
             assertEquals(2, compiled.getJSONArray("inbounds").length())
         }
     }
+
+    @Test
+    fun socksTlsJsonSharesWithTheSameCompiledOutbound() {
+        val imported = socksTlsProfile()
+        val withStaleUri = imported.copy(rawUri = "socks://socks.example.com:443")
+        val shared = requireNotNull(ProxyUriParser.parseSingleProxyUri(ProxyUriParser.toShareUri(withStaleUri)))
+
+        assertEquals(SecurityType.TLS.name, shared.security)
+        assertEquals("tls.example.com", shared.sni)
+        val originalOutbound = XrayConfigCompiler.compileXrayConfigObject(imported, settings, rules)
+            .getJSONArray("outbounds").getJSONObject(0)
+        val sharedOutbound = XrayConfigCompiler.compileXrayConfigObject(shared, settings, rules)
+            .getJSONArray("outbounds").getJSONObject(0)
+        assertEquals(originalOutbound.toString(), sharedOutbound.toString())
+    }
+
+    @Test
+    fun socksTlsShareRefusesJsonOptionsThatWouldBeLost() {
+        val imported = socksTlsProfile(""", "alpn": ["h2"]""")
+        assertEquals("h2", imported.alpn)
+        val failure = assertThrows(IllegalArgumentException::class.java) { ProxyUriParser.toShareUri(imported) }
+        assertTrue(failure.message.orEmpty().contains("cannot be represented losslessly"))
+    }
+
+    private fun socksTlsProfile(extraTlsSettings: String = "") = ProxyUriParser.parseBatchWithReport(
+        """
+        {"outbounds":[{
+          "protocol":"socks",
+          "settings":{"servers":[{"address":"socks.example.com","port":443,"users":[{"user":"test","pass":"fixture"}]}]},
+          "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{
+            "serverName":"tls.example.com","fingerprint":"firefox" $extraTlsSettings
+          }}
+        }]}
+        """.trimIndent()
+    ).nodes.single()
 
     @Test
     fun persistedRoutingStrategiesCannotOverrideBuiltInPolicy() {
