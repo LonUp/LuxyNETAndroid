@@ -6,6 +6,16 @@ A minimal native Android Xray client: **import your configuration, then connect*
 > billing failure since 2026-11-20). The authoritative release gate is the local
 > `scripts/release-gate.sh` — see `docs/release-process.md`.
 
+## Current pre-release
+
+- **Exact Server:** Choose one configuration from Location or a server’s details. Recovery stays on that server; if it is unavailable, choose another server, a country, or Automatic. The exact choice stays on this device and clears on restore.
+- **Offline QR import:** Scan a code with the camera or pick a saved image from **Add configuration**. Decoding works offline. A subscription QR shows the provider host, optional name, and refresh schedule for approval before any fetch.
+- **Traffic Rules:** Choose **Automatic** (device-region rules), **Iran Direct** (bundled Iranian IP ranges and domestic domains), or **Proxy Everything**. **Bypass LAN** and **Block ads** start enabled. Android applies your per-app exclusions, which stay local to the device. Saved changes apply on the next connection or when you tap **Reconnect**.
+- **Quick Settings Tile:** Add **LuxyNet VPN** in Android’s Quick Settings editor. Tap to disconnect or cancel a connection. With VPN permission and an eligible selected target, an idle tap connects; when action is needed in the app, the tile opens Home. The tile shows only connection status.
+- **Network Diagnostics:** Open **Tools** on Home or use **Connection Details**. **Direct Path** tests HTTPS 204 over one validated physical network, outside the VPN. **VPN Tunnel** uses the verified tunnel for HTTPS latency, exit lookup, and a download sample of up to 1 MiB and eight seconds. Changing routes cancels the test. The sample includes request time and is not a sustained speed test.
+- **Log Console:** From the same tools, filter recent events by category, copy the visible redacted log, or clear it. The console keeps the latest 250 entries of the current app session; Room keeps at most 300 recent redacted events.
+- **Storage:** This build uses Room v12 and encrypted backup v2. Backups preserve the routing mode and LAN/ad settings. Incompatible databases and backup versions are rejected; an incompatible database is left in place.
+
 ## 3.8.3 — Hardening and background subscription refresh
 
 - Request the runtime `POST_NOTIFICATIONS` permission before connecting on Android 13+; the status notification is no longer silently dropped after a VPN-permission grant. Always-on starts of an idle tunnel now show *Connecting* instead of a stale *Disconnected* state.
