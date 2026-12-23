@@ -3,9 +3,9 @@ package com.example.core
 import android.content.Context
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.Inet4Address
@@ -13,15 +13,17 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
+import java.util.Properties
+import java.util.zip.CRC32
+import java.util.zip.CheckedOutputStream
 
 /**
  * Offline GeoIP lookup backed by the bundled `geoip.dat` (v2fly/Xray protobuf format).
  *
- * On Android, builds compact sorted binary index files (`geoip_v4_*.idx` and `geoip_v6_*.idx`)
- * once per asset size into `filesDir` and memory-maps them for O(log N) lookups with near-zero
+ * On Android, builds one binary index containing both sorted IP families and their country table
+ * per asset revision in `filesDir` and memory-maps it for O(log N) lookups with near-zero
  * Java heap overhead. Also supports in-memory construction from an [InputStream] or explicit
  * CIDR entries for deterministic JVM unit tests.
  */
@@ -180,7 +182,10 @@ class GeoIpDatabase private constructor(
 
     companion object {
         private const val INDEX_MAGIC = 0x4C584749 // "LXGI"
-        private const val INDEX_VERSION = 1
+        private const val INDEX_VERSION = 2
+        private const val INDEX_PREFIX = "geoip-index-"
+        private const val HEADER_BYTES = 5 * Int.SIZE_BYTES
+        private const val CHECKSUM_BYTES = Int.SIZE_BYTES
         private const val V4_RECORD_BYTES = 10
         private const val V6_RECORD_BYTES = 34
 
@@ -288,104 +293,99 @@ class GeoIpDatabase private constructor(
             )
         }
 
-        private fun loadOrBuildFromAssets(context: Context): GeoIpDatabase {
-            val revision = runCatching {
-                val props = java.util.Properties()
-                context.assets.open("routing-assets.properties").use { props.load(it) }
-                props.getProperty("geoip.sha256")?.take(16)
-            }.getOrNull() ?: "default"
-
-            val dir = File(context.filesDir, "geoip-index-$revision")
-            val metaFile = File(dir, "codes.bin")
-            val v4File = File(dir, "v4.idx")
-            val v6File = File(dir, "v6.idx")
-
-            if (!metaFile.isFile || !v4File.isFile || !v6File.isFile) {
-                dir.mkdirs()
-                val parsed = context.assets.open("geoip.dat").use { parseProtobuf(it) }
-                writeIndexFiles(dir, metaFile, v4File, v6File, parsed)
-                context.filesDir.listFiles()?.forEach { entry ->
-                    if (entry.isDirectory && entry.name.startsWith("geoip-index-") && entry.name != dir.name) {
-                        entry.deleteRecursively()
+        internal fun loadOrBuildFromAssets(context: Context): GeoIpDatabase {
+            val manifest = Properties().apply {
+                context.assets.open("routing-assets.properties").use { load(it) }
+            }
+            val revision = manifest.getProperty("geoip.sha256")
+            check(revision.matches(Regex("[0-9a-f]{64}"))) { "Invalid GeoIP asset manifest" }
+            val index = File(context.filesDir, "${INDEX_PREFIX}v$INDEX_VERSION-$revision.bin")
+            val database = try {
+                loadIndex(index)
+            } catch (_: IOException) {
+                val temporary = File.createTempFile("${INDEX_PREFIX}staging-", ".tmp", context.filesDir)
+                try {
+                    val parsed = context.assets.open("geoip.dat").use(::parseProtobuf)
+                    writeIndex(temporary, parsed)
+                    loadIndex(temporary).also {
+                        check(temporary.renameTo(index)) { "Unable to publish GeoIP index" }
                     }
+                } finally {
+                    temporary.delete()
                 }
             }
-
-            val codes = DataInputStream(BufferedInputStream(metaFile.inputStream())).use { dis ->
-                val magic = dis.readInt()
-                val ver = dis.readInt()
-                check(magic == INDEX_MAGIC && ver == INDEX_VERSION) { "Invalid GeoIP index header" }
-                val count = dis.readInt()
-                Array(count) { dis.readUTF() }
+            context.filesDir.listFiles()?.forEach { entry ->
+                if (entry.name.startsWith(INDEX_PREFIX) && entry != index) entry.deleteRecursively()
             }
-
-            val v4Buf = mapReadOnly(v4File)
-            val v4Count = (v4File.length() / V4_RECORD_BYTES).toInt()
-            val v6Buf = mapReadOnly(v6File)
-            val v6Count = (v6File.length() / V6_RECORD_BYTES).toInt()
-
-            return GeoIpDatabase(
-                codes = codes,
-                v4Store = MappedV4Store(v4Buf, 0, v4Count),
-                v6Store = MappedV6Store(v6Buf, 0, v6Count)
-            )
+            return database
         }
 
-        private fun mapReadOnly(file: File): MappedByteBuffer {
+        private fun loadIndex(file: File): GeoIpDatabase =
             RandomAccessFile(file, "r").use { raf ->
-                return raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, file.length()).apply {
-                    order(ByteOrder.BIG_ENDIAN)
+                val length = raf.length()
+                if (length !in (HEADER_BYTES + CHECKSUM_BYTES).toLong()..Int.MAX_VALUE.toLong() ||
+                    raf.readInt() != INDEX_MAGIC || raf.readInt() != INDEX_VERSION
+                ) throw IOException("Invalid GeoIP index header")
+                val codeCount = raf.readInt()
+                val v4Count = raf.readInt()
+                val v6Count = raf.readInt()
+                val v4Bytes = v4Count.toLong() * V4_RECORD_BYTES
+                val v6Bytes = v6Count.toLong() * V6_RECORD_BYTES
+                val codeBytes = length - HEADER_BYTES - CHECKSUM_BYTES - v4Bytes - v6Bytes
+                if (codeCount !in 1..Short.MAX_VALUE.toInt() || v4Count < 0 || v6Count < 0 ||
+                    codeBytes < codeCount * 2L
+                ) throw IOException("Invalid GeoIP index counts")
+                val codes = Array(codeCount) { raf.readUTF() }
+                val v4Offset = raf.filePointer
+                if (v4Offset != HEADER_BYTES + codeBytes) throw IOException("Invalid GeoIP index length")
+                val buffer = raf.channel.map(FileChannel.MapMode.READ_ONLY, 0L, length)
+                    .order(ByteOrder.BIG_ENDIAN)
+                val checksumOffset = buffer.capacity() - CHECKSUM_BYTES
+                val crc = CRC32()
+                val block = ByteArray(64 * 1024)
+                buffer.limit(checksumOffset)
+                while (buffer.hasRemaining()) {
+                    val size = minOf(buffer.remaining(), block.size)
+                    buffer.get(block, 0, size)
+                    crc.update(block, 0, size)
                 }
+                buffer.clear()
+                if (buffer.getInt(checksumOffset) != crc.value.toInt()) throw IOException("Corrupt GeoIP index")
+                GeoIpDatabase(
+                    codes, MappedV4Store(buffer, v4Offset.toInt(), v4Count),
+                    MappedV6Store(buffer, (v4Offset + v4Bytes).toInt(), v6Count)
+                )
             }
-        }
 
-        private fun writeIndexFiles(
-            dir: File,
-            metaFile: File,
-            v4File: File,
-            v6File: File,
-            parsed: ParsedGeoIp
-        ) {
-            val metaTmp = File(dir, "codes.tmp")
-            val v4Tmp = File(dir, "v4.tmp")
-            val v6Tmp = File(dir, "v6.tmp")
-            try {
-                DataOutputStream(BufferedOutputStream(metaTmp.outputStream())).use { dos ->
-                    dos.writeInt(INDEX_MAGIC)
-                    dos.writeInt(INDEX_VERSION)
-                    dos.writeInt(parsed.codes.size)
-                    for (code in parsed.codes) dos.writeUTF(code)
-                }
-
+        private fun writeIndex(file: File, parsed: ParsedGeoIp) {
+            val crc = CRC32()
+            file.outputStream().use { raw ->
+                val output = DataOutputStream(BufferedOutputStream(raw, 64 * 1024))
+                val payload = DataOutputStream(CheckedOutputStream(output, crc))
+                payload.writeInt(INDEX_MAGIC)
+                payload.writeInt(INDEX_VERSION)
+                payload.writeInt(parsed.codes.size)
+                payload.writeInt(parsed.v4Count)
+                payload.writeInt(parsed.v6Count)
+                for (code in parsed.codes) payload.writeUTF(code)
                 val v4Order = sortV4Indices(parsed.v4Starts, parsed.v4Count)
-                DataOutputStream(BufferedOutputStream(v4Tmp.outputStream(), 64 * 1024)).use { dos ->
-                    for (i in 0 until parsed.v4Count) {
-                        val src = v4Order[i]
-                        dos.writeInt(parsed.v4Starts[src])
-                        dos.writeInt(parsed.v4Ends[src])
-                        dos.writeShort(parsed.v4Codes[src].toInt())
-                    }
+                for (src in v4Order) {
+                    payload.writeInt(parsed.v4Starts[src])
+                    payload.writeInt(parsed.v4Ends[src])
+                    payload.writeShort(parsed.v4Codes[src].toInt())
                 }
 
                 val v6Order = sortV6Indices(parsed.v6StartHi, parsed.v6StartLo, parsed.v6Count)
-                DataOutputStream(BufferedOutputStream(v6Tmp.outputStream(), 64 * 1024)).use { dos ->
-                    for (i in 0 until parsed.v6Count) {
-                        val src = v6Order[i]
-                        dos.writeLong(parsed.v6StartHi[src])
-                        dos.writeLong(parsed.v6StartLo[src])
-                        dos.writeLong(parsed.v6EndHi[src])
-                        dos.writeLong(parsed.v6EndLo[src])
-                        dos.writeShort(parsed.v6Codes[src].toInt())
-                    }
+                for (src in v6Order) {
+                    payload.writeLong(parsed.v6StartHi[src])
+                    payload.writeLong(parsed.v6StartLo[src])
+                    payload.writeLong(parsed.v6EndHi[src])
+                    payload.writeLong(parsed.v6EndLo[src])
+                    payload.writeShort(parsed.v6Codes[src].toInt())
                 }
-
-                check(metaTmp.renameTo(metaFile)) { "Failed to commit GeoIP codes index" }
-                check(v4Tmp.renameTo(v4File)) { "Failed to commit GeoIP v4 index" }
-                check(v6Tmp.renameTo(v6File)) { "Failed to commit GeoIP v6 index" }
-            } finally {
-                metaTmp.delete()
-                v4Tmp.delete()
-                v6Tmp.delete()
+                output.writeInt(crc.value.toInt())
+                output.flush()
+                raw.fd.sync()
             }
         }
 
