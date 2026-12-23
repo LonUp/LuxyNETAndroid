@@ -577,6 +577,20 @@ class MinimalImportTest {
         assertEquals("Local", repository.getAllSubscriptions().single().name)
     }
 
+    @Test fun fetchFollowsLocalRedirectsAndRejectsPublicHttpBeforeSaving() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/feed"))
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importSubscriptionUrl(server.url("/local").toString()).subscriptions)
+        assertEquals(2, server.requestCount)
+
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "http://public.example/feed"))
+        val rejected = importer.importSubscriptionUrl(server.url("/blocked").toString())
+        assertEquals(0, rejected.subscriptions)
+        assertEquals(listOf("Subscription URL must use HTTPS"), rejected.failures)
+        assertEquals(3, server.requestCount)
+        assertEquals(server.url("/local").toString(), repository.getAllSubscriptions().single().url)
+    }
+
     private suspend fun fetchAcrossEdit(
         fetch: suspend () -> ImportSummary,
         heldResponse: MockResponse = MockResponse().setBody(second).setHeader("profile-title", "Provider refreshed"),

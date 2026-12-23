@@ -2,16 +2,17 @@ package com.example.core
 
 import com.example.xraycore.VpnSocketProtector
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.Response
-import java.io.IOException
-import kotlin.coroutines.resume
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 data class SubscriptionFetchResult(
     val success: Boolean,
@@ -45,7 +46,8 @@ object SubscriptionFetcher {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .callTimeout(25, TimeUnit.SECONDS)
-            .followRedirects(true)
+            .followRedirects(false)
+            .addInterceptor(SubscriptionRedirectInterceptor)
             .build()
     }
 
@@ -71,7 +73,11 @@ object SubscriptionFetcher {
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (continuation.isActive) continuation.resume(
-                        SubscriptionFetchResult(false, error = "Subscription request failed. Check your network and URL")
+                        SubscriptionFetchResult(
+                            false,
+                            error = if (e is SubscriptionRedirectException) e.message
+                            else "Subscription request failed. Check your network and URL"
+                        )
                     )
                 }
 
@@ -105,6 +111,35 @@ object SubscriptionFetcher {
                     if (continuation.isActive) continuation.resume(result)
                 }
             })
+        }
+    }
+}
+
+private class SubscriptionRedirectException(message: String) : IOException(message)
+
+/** Follow validated GET redirects in one cancellable call, sharing the request deadline. */
+internal object SubscriptionRedirectInterceptor : Interceptor {
+    private const val MAX_REDIRECTS = 5
+    private val redirectCodes = setOf(300, 301, 302, 303, 307, 308)
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        var request = chain.request()
+        var redirects = 0
+        while (true) {
+            val response = chain.proceed(request)
+            val location = response.header("Location")
+            if (response.code !in redirectCodes || location == null) return response
+            response.close()
+
+            if (redirects == MAX_REDIRECTS) throw SubscriptionRedirectException("Too many subscription redirects")
+            val nextUrl = request.url.resolve(location)
+                ?: throw SubscriptionRedirectException("Invalid subscription redirect URL")
+            if (request.url.isHttps && !nextUrl.isHttps) {
+                throw SubscriptionRedirectException("Subscription URL must use HTTPS")
+            }
+            SubscriptionUrlPolicy.rejection(nextUrl)?.let { throw SubscriptionRedirectException(it) }
+            request = request.newBuilder().url(nextUrl).build()
+            redirects++
         }
     }
 }

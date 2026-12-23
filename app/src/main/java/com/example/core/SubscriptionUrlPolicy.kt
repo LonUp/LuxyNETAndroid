@@ -1,5 +1,6 @@
 package com.example.core
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Rejects cleartext subscription URLs. Fetching over http:// leaks config contents
@@ -10,14 +11,18 @@ object SubscriptionUrlPolicy {
     /** null when the URL is acceptable; otherwise the user-visible rejection message. */
     fun rejection(url: String): String? {
         val parsed = url.trim().toHttpUrlOrNull() ?: return "Subscription URL must use HTTP or HTTPS"
-        return when {
-            parsed.scheme == "https" -> null
-            parsed.scheme == "http" && isLoopback(parsed.host) -> null
-            parsed.scheme == "http" -> "Subscription URL must use HTTPS"
-            else -> "Subscription URL must use HTTP or HTTPS"
-        }
+        return rejection(parsed)
     }
 
-    private fun isLoopback(host: String): Boolean =
-        host == "localhost" || host.startsWith("127.") || host == "::1"
+    internal fun rejection(url: HttpUrl): String? =
+        if (url.isHttps || isLoopback(url.host)) null else "Subscription URL must use HTTPS"
+
+    private fun isLoopback(host: String): Boolean {
+        if (host == "localhost" || host == "::1") return true
+        val octets = host.split('.')
+        return octets.size == 4 && octets.first() == "127" && octets.all { part ->
+            val octet = part.toIntOrNull()
+            octet != null && octet in 0..255 && part == octet.toString()
+        }
+    }
 }
