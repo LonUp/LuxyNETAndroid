@@ -151,6 +151,39 @@ class ConfigLabTest {
     }
 
     @Test
+    fun rawXrayJsonBlankStreamFieldsUseTheOmittedDefaultsAndStillRequireEncryption() {
+        val key = Base64Compat.encodeToString(ByteArray(32) { it.toByte() }, urlSafe = true, noPadding = true)
+        val encryption = "mlkem768x25519plus.xorpub.0rtt.$key"
+        val raw = compileTestTunnelConfig(parse("vless://$uuid@fixture.example?encryption=$encryption"))
+        val outbound = raw.getJSONArray("outbounds").getJSONObject(0)
+        for (stream in listOf(JSONObject(), JSONObject().put("network", "").put("security", " \t"))) {
+            outbound.put("streamSettings", stream)
+            val node = ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.single()
+            assertEquals("TCP", node.transport)
+            assertEquals(SecurityType.NONE.name, node.security)
+            assertEquals(encryption, node.encryption)
+        }
+        outbound.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
+            .getJSONArray("users").getJSONObject(0).put("encryption", "none")
+        assertTrue(ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.isEmpty())
+    }
+
+    @Test
+    fun rawXrayJsonDoesNotInferTrojanTlsOrAcceptUnknownFieldsAsDefaults() {
+        val raw = compileTestTunnelConfig(parse(samples.getValue(ProxyProtocol.TROJAN)))
+        val stream = raw.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
+        stream.put("network", "")
+        assertEquals("TCP", ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.single().transport)
+        stream.put("network", "kcp")
+        assertTrue(ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.isEmpty())
+        stream.remove("network")
+        stream.remove("security")
+        assertTrue(ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.isEmpty())
+        stream.put("security", "")
+        assertTrue(ProxyUriParser.parseBatchWithReport(raw.toString()).nodes.isEmpty())
+    }
+
+    @Test
     fun malformedVlessEncryptionCannotEnterParserOrCompiler() {
         val node = parse(samples.getValue(ProxyProtocol.VLESS))
         for (encryption in listOf(

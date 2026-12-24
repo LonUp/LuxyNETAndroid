@@ -226,6 +226,31 @@ class VlessShareCompatibilityTest {
         rejection("$base?security=none&encryption=NONE", ProxyRejectionReason.UNENCRYPTED_VLESS)
     }
 
+    @Test fun blankSecurityStillRequiresVlessPayloadEncryption() {
+        for (security in listOf("", "%20%09")) {
+            for (encryption in listOf("", "&encryption=", "&encryption=none")) {
+                rejection("$base?security=$security$encryption", ProxyRejectionReason.UNENCRYPTED_VLESS)
+            }
+        }
+        rejection(
+            "$base?security=&encryption=mlkem768x25519plus.xorpub.0rtt.short",
+            ProxyRejectionReason.UNSUPPORTED_ENCRYPTION
+        )
+    }
+
+    @Test fun blankTransportDefaultsToTcpButUnknownOrConflictingOptionsStillReject() {
+        val tls = "$base?security=tls"
+        val omitted = parse(tls)
+        for (type in listOf("", "%20%09")) {
+            val explicit = parse("$tls&type=$type")
+            assertEquals("TCP", explicit.transport)
+            assertEquals(ConfigFingerprint.compute(omitted), ConfigFingerprint.compute(explicit))
+        }
+        rejection("$tls&type=kcp", ProxyRejectionReason.UNSUPPORTED_TRANSPORT)
+        rejection("$tls&type=&type=kcp", ProxyRejectionReason.CONFLICTING_QUERY_OPTIONS)
+        rejection("$base?security=&security=tls", ProxyRejectionReason.CONFLICTING_QUERY_OPTIONS)
+    }
+
     @Test fun bracketedIpv6DefaultPortAndTolerantFragmentsSurviveEdgeMarks() {
         val fragment = "Server 🇮🇷 ? /! %ZZ"
         val wrapped = "\uFEFF\u202A \u200Evless://$id@[2001:db8::1]?security=tls#$fragment\u2069\u200B"

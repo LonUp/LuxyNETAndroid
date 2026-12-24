@@ -104,6 +104,21 @@ class MinimalImportTest {
         assertFalse(repository.getSettings().experimentalModeEnabled)
     }
 
+    @Test fun clipboardVlessWithBlankSecurityPersistsMlKemAndVision() = runBlocking {
+        val encryption = "mlkem768x25519plus.xorpub.0rtt.hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+        val clipboard = "vless://00000000-0000-4000-8000-000000000000@example.com:443?security=" +
+            "&encryption=$encryption&headerType=none&type=tcp&flow=xtls-rprx-vision#%F0%9F%87%A9%F0%9F%87%AA%20DE"
+
+        assertEquals(ImportSummary(profiles = 1), importer.importText(clipboard))
+        val profile = repository.getAllProfiles().single()
+        assertEquals("NONE", profile.security)
+        assertEquals("TCP", profile.transport)
+        assertEquals(encryption, profile.encryption)
+        assertEquals("xtls-rprx-vision", profile.flow)
+        assertEquals("🇩🇪 DE", profile.name)
+        assertTrue(repository.getAllSubscriptions().isEmpty())
+    }
+
     @Test fun failedRefreshNeverCountsSuccessOrOverwritesWorkingNodes() = runBlocking {
         val url = server.url("/subscription").toString()
         server.enqueue(MockResponse().setBody(first))

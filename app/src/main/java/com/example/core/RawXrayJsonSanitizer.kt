@@ -202,13 +202,16 @@ object RawXrayJsonSanitizer {
         if (protocol != ProxyProtocol.SOCKS && secret.isEmpty()) return null
 
         val stream = outbound.optJSONObject("streamSettings")
-        val transport = TransportType.parse(stream?.optString("network", "tcp"))
-        if (stream?.optString("network", "tcp")?.lowercase() !in
-            setOf(null, "tcp", "raw", "ws", "websocket", "grpc", "httpupgrade", "xhttp", "splithttp")) return null
-        if (stream?.optString("security", "none")?.lowercase() !in setOf(null, "none", "tls", "reality")) return null
+        val network = stream?.optString("network").orEmpty().ifBlank { "tcp" }
+        if (network.lowercase(Locale.ROOT) !in
+            setOf("tcp", "raw", "ws", "websocket", "grpc", "httpupgrade", "xhttp", "splithttp")) return null
+        // These are Xray stream defaults, independent of the Trojan share-link TLS default.
+        val securityName = stream?.optString("security").orEmpty().ifBlank { "none" }
+        if (securityName.lowercase(Locale.ROOT) !in setOf("none", "tls", "reality")) return null
         if (stream?.has("finalmask") == true || stream?.has("finalMask") == true ||
             stream?.optJSONObject("sockopt")?.has("dialerProxy") == true) return null
-        val security = SecurityType.parse(stream?.optString("security", "none"))
+        val transport = TransportType.parse(network)
+        val security = SecurityType.parse(securityName)
         val tlsSettings = stream?.optJSONObject("tlsSettings")
         val realitySettings = stream?.optJSONObject("realitySettings")
         val wsSettings = stream?.optJSONObject("wsSettings")

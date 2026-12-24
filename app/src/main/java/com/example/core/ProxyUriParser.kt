@@ -78,7 +78,18 @@ object ProxyUriParser {
             val value = decodeUriComponent(pair.substringAfter('=', ""))
             if (out.put(key, value) != null) reject(ProxyRejectionReason.CONFLICTING_QUERY_OPTIONS)
         }
+        // Check for duplicates first so a blank option cannot hide a conflicting value.
+        out.entries.removeAll { (key, value) -> (key == "security" || key == "type") && value.isBlank() }
         return out
+    }
+
+    private fun requireSupportedQueryOptions(params: Map<String, String>, supported: Set<String> = emptySet()) {
+        when (params.keys.firstOrNull { it !in supported }) {
+            null -> return
+            "type" -> reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT)
+            "security" -> reject(ProxyRejectionReason.UNSUPPORTED_SECURITY)
+            else -> reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
+        }
     }
 
     private fun parseUrlParts(raw: String): UrlParts {
@@ -140,7 +151,9 @@ object ProxyUriParser {
 
 
     private fun parseVmess(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
-        val payload = raw.substring(raw.indexOf("://") + 3).substringBefore('#').trim()
+        val beforeFragment = raw.substring(raw.indexOf("://") + 3).substringBefore('#')
+        requireSupportedQueryOptions(parseQueryParams(beforeFragment.substringAfter('?', "")))
+        val payload = beforeFragment.substringBefore('?').trim()
         val jsonStr = decodeBase64Safe(payload) ?: return null
         ImportInput.checkJsonStructure(jsonStr, "VMess JSON")
         val json = JSONObject(jsonStr)
@@ -150,12 +163,15 @@ object ProxyUriParser {
         if (address.isEmpty() || port !in 1..65535 || uuid.isEmpty()) return null
 
         val remark = json.optString("ps", "").trim().ifEmpty { "$address:$port" }
-        val net = json.optString("net", "tcp")
-        val tls = json.optString("tls", "")
+        val net = json.optString("net").ifBlank { "tcp" }
+        if (net.lowercase(Locale.ROOT) !in supportedTransports) reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT)
+        val tls = json.optString("tls").ifBlank { "none" }
+        if (!tls.equals("none", ignoreCase = true) && !tls.equals("tls", ignoreCase = true)) {
+            reject(ProxyRejectionReason.UNSUPPORTED_SECURITY)
+        }
         val security = if (tls.equals("tls", ignoreCase = true)) SecurityType.TLS else SecurityType.NONE
-        if (net.lowercase() !in supportedTransports || tls.lowercase() !in setOf("", "none", "tls")) return null
-        val headerType = json.optString("type", "none")
-        if (json.optInt("aid", 0) != 0 || (headerType !in setOf("", "none") &&
+        val headerType = json.optString("type").ifBlank { "none" }
+        if (json.optInt("aid", 0) != 0 || (headerType != "none" &&
                 !(TransportType.parse(net) == TransportType.GRPC && headerType == "gun"))) return null
 
         return ServerProfileEntity(
@@ -225,7 +241,7 @@ object ProxyUriParser {
         val credential = if (protocol == ProxyProtocol.VLESS) decodeUriComponent(parts.userInfo) else urlDecode(parts.userInfo)
         if (credential.isBlank()) reject(ProxyRejectionReason.MISSING_CREDENTIAL)
         val params = parseQueryParams(parts.rawQuery)
-        if (params.keys.any { it !in vlessAndTrojanParams }) reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
+        requireSupportedQueryOptions(params, vlessAndTrojanParams)
         val allowInsecure = disablesTlsVerification(params)
         val transport = params["type"]?.trim()?.lowercase(Locale.ROOT)
         if (transport != null && transport !in supportedTransports) reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT)
@@ -343,9 +359,7 @@ object ProxyUriParser {
     private fun parseShadowsocks(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
         val withoutScheme = raw.substring(raw.indexOf("://") + 3)
         val beforeFragment = withoutScheme.substringBefore('#')
-        if (parseQueryParams(beforeFragment.substringAfter('?', "")).isNotEmpty()) {
-            reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
-        }
+        requireSupportedQueryOptions(parseQueryParams(beforeFragment.substringAfter('?', "")))
         val remark = urlDecode(withoutScheme.substringAfter('#', "")).trim()
         val mainPart = beforeFragment.substringBefore('?')
 
@@ -391,9 +405,7 @@ object ProxyUriParser {
     private fun parseSocks(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
         val parts = parseUrlParts(raw)
         val params = parseQueryParams(parts.rawQuery)
-        if (params.keys.any { it !in setOf("security", "sni", "peer", "allowInsecure", "insecure", "fp") }) {
-            reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
-        }
+        requireSupportedQueryOptions(params, setOf("security", "sni", "peer", "allowInsecure", "insecure", "fp"))
         if (params["security"]?.lowercase()?.let { it !in setOf("none", "tls") } == true) {
             reject(ProxyRejectionReason.UNSUPPORTED_SECURITY)
         }

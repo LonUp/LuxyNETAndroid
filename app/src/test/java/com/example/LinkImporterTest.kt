@@ -1,6 +1,9 @@
 package com.example
 
 import com.example.core.Base64Compat
+import com.example.core.ProxyParseResult
+import com.example.core.ProxyRejectionReason
+import com.example.core.ProxyUriParser
 import com.example.data.import.LinkImporter
 import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
@@ -40,6 +43,51 @@ class LinkImporterTest {
         assertEquals("u+ser:p@ss", node.uuidOrPassword)
         assertEquals(SecurityType.TLS.name, node.security)
         assertEquals("tls.example", node.sni)
+    }
+
+    @Test fun trojanBlankSecurityKeepsTheOmittedTlsDefault() {
+        val trojan = "trojan://test-password@fixture.example:443"
+        for (options in listOf("", "?security=&type=", "?security=%20%09&type=%20")) {
+            val node = (LinkImporter.handle(trojan + options) as LinkImporter.Result.Nodes).nodes.single()
+            assertEquals(SecurityType.TLS.name, node.security)
+            assertEquals(TransportType.TCP.name, node.transport)
+        }
+        assertEquals(ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_SECURITY),
+            ProxyUriParser.parseSingleProxyUri("$trojan?security=none"))
+    }
+
+    @Test fun fixedTransportShareFormatsAcceptBlankDefaultsWithoutIgnoringExplicitOptions() {
+        val ss = "ss://aes-256-gcm:test-password@fixture.example:8388"
+        val socks = "socks5://user:pass@fixture.example:1080"
+        for (link in listOf(ss, socks)) {
+            val node = (LinkImporter.handle("$link?security=&type=%20%09") as LinkImporter.Result.Nodes).nodes.single()
+            assertEquals(SecurityType.NONE.name, node.security)
+            assertEquals(TransportType.TCP.name, node.transport)
+            assertEquals(ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_TRANSPORT),
+                ProxyUriParser.parseSingleProxyUri("$link?type=kcp"))
+        }
+        assertEquals(ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_SECURITY),
+            ProxyUriParser.parseSingleProxyUri("$ss?security=tls"))
+    }
+
+    @Test fun vmessBlankFieldsAndQueryDefaultsPreserveItsPayloadSettings() {
+        val vmess = JSONObject().put("add", "fixture.example").put("port", "443").put("id", id)
+        fun share() = "vmess://" + Base64Compat.encodeToString(vmess.toString().toByteArray(), urlSafe = true, noPadding = true)
+        val omitted = (LinkImporter.handle(share()) as LinkImporter.Result.Nodes).nodes.single()
+        vmess.put("net", " ").put("tls", "\t").put("type", " ")
+        val blank = (LinkImporter.handle("${share()}?security=&type=%20") as LinkImporter.Result.Nodes).nodes.single()
+        assertEquals(SecurityType.NONE.name, omitted.security)
+        assertEquals(TransportType.TCP.name, omitted.transport)
+        assertEquals(omitted.security, blank.security)
+        assertEquals(omitted.transport, blank.transport)
+
+        vmess.put("net", "grpc").put("tls", "tls").put("type", "gun")
+        val explicit = (LinkImporter.handle("${share()}?security=&type=") as LinkImporter.Result.Nodes).nodes.single()
+        assertEquals(SecurityType.TLS.name, explicit.security)
+        assertEquals(TransportType.GRPC.name, explicit.transport)
+        vmess.put("net", "kcp")
+        assertEquals(ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_TRANSPORT),
+            ProxyUriParser.parseSingleProxyUri(share()))
     }
 
     @Test fun rejectsForkFeaturesUnknownTransportsAndInvalidPorts() {
