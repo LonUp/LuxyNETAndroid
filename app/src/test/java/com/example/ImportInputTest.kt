@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
 import com.example.core.ProxyUriParser
@@ -28,7 +29,7 @@ class ImportInputTest {
     @Test fun clipboardImportRejectsWholeOversizedInputBeforeParsingAnyNodes() {
         val text = "socks://host.example:1080\n" + "x".repeat(ImportInput.MAX_BYTES)
         val result = LinkImporter.handleMany(text).single() as LinkImporter.Result.Unsupported
-        assertEquals(ImportInput.TOO_LARGE, result.reason)
+        assertEquals(Message(ImportInput.TOO_LARGE), result.failure)
     }
 
     @Test fun streamPreservesValidUtf8Text() {
@@ -46,7 +47,7 @@ class ImportInputTest {
             assertTrue(ImportInput.isWithinLimit(json))
             val report = ProxyUriParser.parseBatchWithReport(json)
             assertTrue(report.nodes.isEmpty())
-            assertEquals(listOf(reason), report.failures)
+            assertEquals(listOf(Message(reason)), report.failures)
         }
     }
 
@@ -55,9 +56,9 @@ class ImportInputTest {
         val outbounds = List(ImportInput.MAX_NODES + 1) { outbound }.joinToString(",")
         val report = ProxyUriParser.parseBatchWithReport("""{"outbounds":[$outbounds]}""")
         assertTrue(report.nodes.isEmpty())
-        assertEquals(listOf(ImportInput.TOO_MANY_NODES), report.failures)
+        assertEquals(listOf(Message(ImportInput.TOO_MANY_NODES)), report.failures)
         val urls = (0..ImportInput.MAX_SUBSCRIPTION_URLS).joinToString("\n") { "https://example.test/$it" }
         val result = LinkImporter.handleMany("socks://test.example:1080\n$urls").single() as LinkImporter.Result.Unsupported
-        assertEquals(ImportInput.TOO_MANY_URLS, result.reason)
+        assertEquals(Message(ImportInput.TOO_MANY_URLS), result.failure)
     }
 }

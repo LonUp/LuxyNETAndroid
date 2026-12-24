@@ -29,6 +29,7 @@ import com.example.data.model.MeasurementType
 import com.example.data.model.SourceType
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
+import com.example.i18n.UiNotice
 import com.example.ui.LuxyVpnViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -277,7 +278,7 @@ class AutomaticSelectionAndHealthTest {
         withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("done") }
         vm.toggleConnect()
         awaitMainUntil { vm.uiNotice.value != null }
-        assertTrue(vm.uiNotice.value!!.contains("All connection sources are disabled"))
+        assertTrue((vm.uiNotice.value as UiNotice.Message).text.contains("All connection sources are disabled"))
         assertEquals(ConnectionState.DISCONNECTED, app.tunnelManager.telemetry.value.connectionState)
     }
 

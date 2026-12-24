@@ -151,7 +151,7 @@ object RawXrayJsonSanitizer {
                 port = vnext.optInt("port", 0)
                 val user = credential ?: vnext.optJSONArray("users")?.optJSONObject(0) ?: return null
                 secret = user.optString("id", "").trim()
-                encryption = user.optString("encryption", "none").trim().ifEmpty { "none" }
+                encryption = ClientPolicy.canonicalVlessEncryption(user.optString("encryption", "none"))
                 flow = user.optString("flow", "")
                 packetEncoding = user.optString("packetEncoding", "").trim().lowercase(Locale.ROOT)
                 if (packetEncoding.isNotEmpty() && packetEncoding != "xudp") return null
@@ -217,9 +217,10 @@ object RawXrayJsonSanitizer {
         val httpUpgradeSettings = stream?.optJSONObject("httpupgradeSettings")
         if (stream?.optJSONObject("tcpSettings")?.optJSONObject("header")?.optString("type", "none")
                 ?.let { it != "none" } == true) return null
-        if (grpcSettings?.optBoolean("multiMode", false) == true || xhttpSettings?.has("extra") == true) return null
+        val grpcMultiMode = grpcSettings?.optBoolean("multiMode", false) == true
+        if ((grpcMultiMode && transport != TransportType.GRPC) || xhttpSettings?.has("extra") == true) return null
         val xhttpMode = xhttpSettings?.optString("mode", "auto")?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (xhttpMode.isNotEmpty() && xhttpMode !in setOf("auto", "packet-up", "stream-up", "stream-one")) return null
+        if (xhttpMode.isNotEmpty() && xhttpMode !in ClientPolicy.xhttpModes) return null
         if (tlsSettings?.has("certificates") == true || tlsSettings?.has("pinnedPeerCertificateChainSha256") == true) return null
         if (tlsSettings?.optBoolean("disableSystemRoot", false) == true) return null
 
@@ -295,7 +296,9 @@ object RawXrayJsonSanitizer {
             groupName = groupName,
             featureOverrides = NodeFeatureOverrides(
                 packetEncoding = packetEncoding,
-                xhttpMode = if (transport == TransportType.XHTTP && xhttpMode != "auto") xhttpMode else ""
+                spiderX = if (security == SecurityType.REALITY) realitySettings?.optString("spiderX", "").orEmpty() else "",
+                xhttpMode = if (transport == TransportType.XHTTP && xhttpMode != "auto") xhttpMode else "",
+                grpcMultiMode = grpcMultiMode
             ).encode(),
             sourceType = if (subscriptionId != null) SourceType.SUBSCRIPTION.name else SourceType.MANUAL.name
         ).takeIf(ClientPolicy::isSupported)

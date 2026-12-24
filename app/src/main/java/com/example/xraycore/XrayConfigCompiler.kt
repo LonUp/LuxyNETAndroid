@@ -25,7 +25,7 @@ internal object XrayConfigCompiler {
             ProxyProtocol.VLESS, ProxyProtocol.VMESS -> {
                 val user = JSONObject().put("id", node.uuidOrPassword)
                 if (protocol == ProxyProtocol.VLESS) {
-                    user.put("encryption", node.encryption.trim().ifEmpty { "none" })
+                    user.put("encryption", ClientPolicy.canonicalVlessEncryption(node.encryption))
                     if (node.flow.isNotBlank()) user.put("flow", node.flow)
                     val packetEncoding = features?.packetEncoding.orEmpty()
                     if (packetEncoding.isNotBlank()) user.put("packetEncoding", packetEncoding)
@@ -88,6 +88,7 @@ internal object XrayConfigCompiler {
             TransportType.GRPC -> stream.put("grpcSettings", JSONObject().apply {
                 put("serviceName", node.serviceName)
                 if (node.hostHeader.isNotBlank()) put("authority", node.hostHeader)
+                if (features?.grpcMultiMode == true) put("multiMode", true)
             })
             TransportType.HTTPUPGRADE -> stream.put("httpupgradeSettings", JSONObject().apply {
                 put("path", node.path.ifBlank { "/" })

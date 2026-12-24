@@ -87,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -109,6 +110,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.core.SubscriptionInputException
+import com.example.core.ImportFailure
 import com.example.core.SubscriptionInputFailure
 import com.example.core.SubscriptionRefreshSchedule
 import com.example.core.SubscriptionUrlPolicy
@@ -1812,12 +1814,12 @@ private fun AddSubscriptionUrlForm(
     onAdd: (String, String, SubscriptionRefreshSchedule, (ImportSummary) -> Unit) -> Unit
 ) {
     val colors = LocalLuxyColors.current
-    val language = LocalConfiguration.current.locales[0].language
+    val context = LocalContext.current
     val invalidUrlMessage = stringResource(R.string.sub_url_invalid)
     var url by remember { mutableStateOf("") }
     var name by rememberSaveable { mutableStateOf("") }
     var schedule by rememberSaveable { mutableStateOf(SubscriptionRefreshSchedule.DEFAULT) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<ImportFailure?>(null) }
     var submitting by remember { mutableStateOf(false) }
     val canSubmit = enabled && !submitting
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -1882,7 +1884,7 @@ private fun AddSubscriptionUrlForm(
             RefreshSchedulePicker(schedule, canSubmit) { schedule = it }
             error?.let {
                 Text(
-                    text = UiText.translate(language, it),
+                    text = UiText.importFailure(context, it),
                     color = colors.error,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -1906,7 +1908,9 @@ private fun AddSubscriptionUrlForm(
                     onClick = {
                         val invalid = subscriptionUrlError(url)
                         if (invalid != null) {
-                            error = if (invalid == SubscriptionInputFailure.INVALID_URL) invalidUrlMessage else invalid.message
+                            error = ImportFailure.Message(
+                                if (invalid == SubscriptionInputFailure.INVALID_URL) invalidUrlMessage else invalid.message
+                            )
                         } else {
                             error = null
                             submitting = true

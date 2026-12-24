@@ -1,9 +1,13 @@
 package com.example
 
 import android.app.Application
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.ImportFailure
+import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
+import com.example.core.ProxyRejectionReason
 import com.example.core.SubscriptionInputException
 import com.example.core.SubscriptionInputFailure
 import com.example.core.SubscriptionRefreshSchedule
@@ -16,6 +20,8 @@ import com.example.data.model.StabilitySettings
 import com.example.data.model.ConnectionState
 import com.example.data.model.SourceType
 import com.example.i18n.LocaleManager
+import com.example.i18n.UiNotice
+import com.example.i18n.UiText
 import com.example.ui.LuxyVpnViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.MockResponse
@@ -209,7 +216,7 @@ class ViewModelIntegrationTest {
             repository.saveProfile(node)
             assertTrue(app.tunnelManager.connectCandidates(listOf(node)))
             val blocked = checkNotNull(vm.confirmQrImport(draft, emptyList(), SubscriptionRefreshSchedule.DEFAULT))
-            assertEquals(listOf("Disconnect before importing"), blocked.failures)
+            assertEquals(listOf(Message("Disconnect before importing")), blocked.failures)
             assertEquals(QrImportResult.Rejected("Disconnect before importing"), vm.inspectQrImport(url))
             assertEquals(0, server.requestCount)
             assertTrue(repository.getAllSubscriptions().isEmpty())
@@ -272,7 +279,7 @@ class ViewModelIntegrationTest {
             viewModel.dismissCleanupSuggestions(listOf(item))
             awaitMainUntil {
                 viewModel.smartCleanupPlan.value.totalSuggested == 0 &&
-                    viewModel.uiNotice.value == "Kept 1 configuration(s)"
+                    viewModel.uiNotice.value == UiNotice.Message("Kept 1 configuration(s)")
             }
 
             assertEquals(setOf(key), repository.settingsFlow.first().dismissedCleanupKeys)
@@ -319,18 +326,18 @@ class ViewModelIntegrationTest {
             viewModel.allProfiles.value.isEmpty() &&
                 viewModel.trashEntries.value.size == 1 &&
                 viewModel.lastDeletedBatch.value != null &&
-                viewModel.uiNotice.value == "Moved 1 configuration(s) to Trash"
+                viewModel.uiNotice.value == UiNotice.Message("Moved 1 configuration(s) to Trash")
         }
-        assertEquals("Moved 1 configuration(s) to Trash", viewModel.uiNotice.value)
+        assertEquals(UiNotice.Message("Moved 1 configuration(s) to Trash"), viewModel.uiNotice.value)
 
         val trashEntry = viewModel.trashEntries.value.single()
         viewModel.restoreTrashEntries(listOf(trashEntry.id))
         awaitMainUntil {
             viewModel.allProfiles.value.singleOrNull()?.id == invalid.id &&
                 viewModel.trashEntries.value.isEmpty() &&
-                viewModel.uiNotice.value == "Restored 1 configuration(s)"
+                viewModel.uiNotice.value == UiNotice.Message("Restored 1 configuration(s)")
         }
-        assertEquals("Restored 1 configuration(s)", viewModel.uiNotice.value)
+        assertEquals(UiNotice.Message("Restored 1 configuration(s)"), viewModel.uiNotice.value)
 
         awaitMainUntil { viewModel.smartCleanupPlan.value.totalSuggested == 1 }
         val restoredItem = viewModel.smartCleanupPlan.value.groups.single().items.single()
@@ -340,9 +347,9 @@ class ViewModelIntegrationTest {
         viewModel.permanentlyDeleteTrashEntries(listOf(finalEntry.id))
         awaitMainUntil {
             viewModel.trashEntries.value.isEmpty() &&
-                viewModel.uiNotice.value == "Permanently deleted 1 configuration(s)"
+                viewModel.uiNotice.value == UiNotice.Message("Permanently deleted 1 configuration(s)")
         }
-        assertEquals("Permanently deleted 1 configuration(s)", viewModel.uiNotice.value)
+        assertEquals(UiNotice.Message("Permanently deleted 1 configuration(s)"), viewModel.uiNotice.value)
     }
 
     @Test
@@ -516,11 +523,11 @@ class ViewModelIntegrationTest {
             val result = viewModel.importDeepLinksAsync(
                 "vless://11111111-2222-3333-4444-555555555556@import.example:443?security=tls"
             )
-            assertEquals(listOf("Wait for the current operation to finish"), result.failures)
+            assertEquals(listOf(Message("Wait for the current operation to finish")), result.failures)
         } finally {
             finishRead.countDown()
         }
-        awaitMainUntil { viewModel.uiNotice.value == "Restored 1 configuration(s) and 0 subscription(s)" }
+        awaitMainUntil { viewModel.uiNotice.value == UiNotice.Message("Restored 1 configuration(s) and 0 subscription(s)") }
         assertEquals(listOf(original.address), repository.getAllProfiles().map { it.address })
         assertEquals("en", LocaleManager.currentTag(app))
         assertEquals("en", viewModel.appLanguage.value)
@@ -532,7 +539,7 @@ class ViewModelIntegrationTest {
         shadowOf(app.contentResolver).registerInputStream(uri, ByteArray(ImportInput.MAX_BYTES + 1).inputStream())
         val viewModel = LuxyVpnViewModel(app)
         viewModel.restoreBackupFromUri(uri, "not a real passphrase")
-        awaitMainUntil { viewModel.uiNotice.value == ImportInput.TOO_LARGE }
+        awaitMainUntil { viewModel.uiNotice.value == UiNotice.Message(ImportInput.TOO_LARGE) }
         assertTrue(repository.getAllProfiles().isEmpty())
     }
 
@@ -552,6 +559,49 @@ class ViewModelIntegrationTest {
         } finally {
             file.delete()
         }
+    }
+
+    @Test
+    fun clipboardAndDocumentRejectionsRenderPhysicalLineTwoWithoutLinkData() = runBlocking {
+        val viewModel = LuxyVpnViewModel(app)
+        val tokens = listOf(
+            "11111111-2222-3333-4444-555555555555", "private-host.example.test", "private-key-fixture",
+            "secret-sni.example.test", "secret-fragment-marker", "spider-fixture"
+        )
+        val rejectedLink = "vless://${tokens[0]}@${tokens[1]}?security=reality&pbk=${tokens[2]}" +
+            "&sni=${tokens[3]}&type=xhttp&extra=%7B%22${tokens[5]}%22%3A1%7D#${tokens[4]}"
+        val clipboard = "\r\n\uFEFF\u200F$rejectedLink"
+        val document = "  # Provider list\r\n\u2066$rejectedLink\u2069"
+        val expected = ImportFailure.Link(2, ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA)
+
+        viewModel.importText(clipboard)
+        awaitMainUntil { viewModel.uiNotice.value is UiNotice.Import }
+        val clipboardNotice = viewModel.uiNotice.value as UiNotice.Import
+        assertEquals(1, clipboardNotice.rejectionCount)
+        assertEquals(expected, clipboardNotice.firstFailure)
+        viewModel.clearUiNotice()
+
+        val uri = Uri.parse("content://documents.test/rejected-config.txt")
+        shadowOf(app.contentResolver).registerInputStream(uri, document.byteInputStream())
+        val documentSummary = viewModel.importDeepLinkUriAsync(uri)
+        assertEquals(listOf(expected), documentSummary.failures)
+        assertEquals(1, documentSummary.invalid)
+        assertEquals(clipboardNotice, viewModel.uiNotice.value)
+        assertTrue(repository.getAllProfiles().isEmpty())
+
+        val english = localizedNotice("en", clipboardNotice)
+        val persian = localizedNotice("fa", clipboardNotice)
+        assertEquals("Nothing imported. Rejected 1: Line 2: Unsupported XHTTP extra settings", english)
+        assertEquals("پیکربندی اضافه نشد؛ ۱ مورد پذیرفته نشد: خط ۲: تنظیمات اضافی XHTTP پشتیبانی نمی‌شود", persian)
+        for (output in listOf(english, persian, clipboardNotice.toString(), documentSummary.toString())) {
+            assertFalse(output.contains("vless://"))
+            assertTrue(tokens.none { output.contains(it) })
+        }
+    }
+
+    private fun localizedNotice(language: String, notice: UiNotice): String {
+        val configuration = Configuration(app.resources.configuration).apply { setLocale(Locale.forLanguageTag(language)) }
+        return UiText.render(app.createConfigurationContext(configuration), notice)
     }
 
     @Test

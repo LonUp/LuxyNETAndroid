@@ -36,6 +36,7 @@ object ConfigFingerprint {
         val decodedFeatures = NodeFeatureOverrides.decode(profile.featureOverrides)
         val canonicalFeatures = decodedFeatures.copy(
             packetEncoding = decodedFeatures.packetEncoding.trim().lowercase(Locale.ROOT),
+            spiderX = decodedFeatures.spiderX.takeUnless { it == "/" }.orEmpty(),
             xhttpMode = decodedFeatures.xhttpMode.trim().lowercase(Locale.ROOT).let {
                 if (it == "auto") "" else it
             }
@@ -103,10 +104,7 @@ object ConfigFingerprint {
     private fun normalizeEncryption(protocol: ProxyProtocol, raw: String): String {
         val trimmed = raw.trim()
         return when (protocol) {
-            ProxyProtocol.VLESS -> {
-                if (trimmed.startsWith("mlkem768x25519plus")) trimmed
-                else trimmed.lowercase(Locale.ROOT).ifEmpty { "none" }
-            }
+            ProxyProtocol.VLESS -> ClientPolicy.canonicalVlessEncryption(raw)
             ProxyProtocol.VMESS -> trimmed.lowercase(Locale.ROOT).ifEmpty { "auto" }
             ProxyProtocol.SHADOWSOCKS -> trimmed.lowercase(Locale.ROOT)
             else -> trimmed.lowercase(Locale.ROOT).ifEmpty { "none" }

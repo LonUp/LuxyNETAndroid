@@ -10,6 +10,7 @@ import com.example.data.model.ErrorCategory
 import com.example.data.model.HealthStatus
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
+import com.example.i18n.UiNotice
 import com.example.ui.LuxyVpnViewModel
 import com.example.vpn.LuxyVpnService
 import androidx.lifecycle.viewModelScope
@@ -155,7 +156,7 @@ class CountrySelectionViewModelTest {
                 autoVm.telemetry.value.connectionState == ConnectionState.CONNECTING
         }
         assertTrue(autoVm.telemetry.value.activeNode?.id in setOf("us1", "de1", "de2", "unk1"))
-        assertFalse(autoVm.uiNotice.value?.contains("No servers responded") == true)
+        assertFalse((autoVm.uiNotice.value as? UiNotice.Message)?.text?.contains("No servers responded") == true)
         assertTrue(withContext(Dispatchers.IO) { app.tunnelManager.disconnectAndAwait("test cleanup") })
 
         withContext(Dispatchers.IO) { app.repository.updateSettings { it.copy(selectedCountryCode = "DE") } }
@@ -183,7 +184,7 @@ class CountrySelectionViewModelTest {
 
         vm.toggleConnect()
         awaitMainUntil { vm.uiNotice.value != null }
-        assertEquals("No servers available for the selected country", vm.uiNotice.value)
+        assertEquals(UiNotice.Message("No servers available for the selected country"), vm.uiNotice.value)
         assertEquals("DE", withContext(Dispatchers.IO) { app.repository.getSettings().selectedCountryCode })
         assertNotEquals(ConnectionState.CONNECTED, vm.telemetry.value.connectionState)
     }
@@ -210,7 +211,7 @@ class CountrySelectionViewModelTest {
         // Switching to a country with no servers preserves existing selection and connection.
         vm.requestTarget(ConnectionTarget.Country("FR"))
         awaitMainUntil { vm.uiNotice.value != null }
-        assertEquals("No servers available for the selected country", vm.uiNotice.value)
+        assertEquals(UiNotice.Message("No servers available for the selected country"), vm.uiNotice.value)
         assertEquals("US", withContext(Dispatchers.IO) { app.repository.getSettings().selectedCountryCode })
         assertEquals(ConnectionState.CONNECTING, vm.telemetry.value.connectionState)
 
@@ -257,7 +258,7 @@ class CountrySelectionViewModelTest {
         }
 
         assertTrue(vm.telemetry.value.activeNode?.id in setOf("offline-one", "offline-two"))
-        assertFalse(vm.uiNotice.value?.contains("No servers responded") == true)
+        assertFalse((vm.uiNotice.value as? UiNotice.Message)?.text?.contains("No servers responded") == true)
 
         val stored = withContext(Dispatchers.IO) { app.repository.getAllProfiles() }
         assertEquals(2, stored.size)
@@ -302,7 +303,7 @@ class CountrySelectionViewModelTest {
             vm.requestTarget(ConnectionTarget.Exact(other.id)).join()
             app.repository.setProfileEnabled(other.id, false)
             checkNotNull(vm.confirmTargetSwitch()).join()
-            assertEquals("The selected server is unavailable", vm.uiNotice.value)
+            assertEquals(UiNotice.Message("The selected server is unavailable"), vm.uiNotice.value)
             assertEquals(exact.id, app.repository.getSettings().selectedProfileId)
             assertEquals(running, app.tunnelManager.currentRequestId())
         } finally {

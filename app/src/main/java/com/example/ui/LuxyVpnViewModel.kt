@@ -18,6 +18,7 @@ import com.example.core.DiagnosticResult
 import com.example.core.DirectRoutingMode
 import com.example.core.EncryptedConfigVault
 import com.example.core.failureMessage
+import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
 import com.example.core.ImportTooLargeException
 import com.example.core.NetworkFingerprintProvider
@@ -54,6 +55,7 @@ import com.example.data.model.TrashEntry
 import com.example.data.repository.BackupRepositoryHelper
 import com.example.data.repository.BackupRestoreSummary
 import com.example.data.repository.RestoreReconciliationException
+import com.example.i18n.UiNotice
 import com.example.vpn.TunnelManager
 import com.example.vpn.TargetChange
 import kotlinx.coroutines.CancellationException
@@ -97,8 +99,8 @@ class LuxyVpnViewModel internal constructor(
     private var selectionJob: Job? = null
     private var retestJob: Job? = null
     private var lastTrashPurgeAtElapsedMs = Long.MIN_VALUE
-    private val _uiNotice = MutableStateFlow<String?>(null)
-    val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
+    private val _uiNotice = MutableStateFlow<UiNotice?>(null)
+    internal val uiNotice: StateFlow<UiNotice?> = _uiNotice.asStateFlow()
 
     val settings: StateFlow<StabilitySettings> = repository.settingsFlow
         .map(ClientPolicy::settings)
@@ -356,7 +358,7 @@ class LuxyVpnViewModel internal constructor(
 
     fun clearUiNotice() { _uiNotice.value = null }
     fun clearLastDeletedBatch() { _lastDeletedBatch.value = null }
-    fun showNotice(message: String) { _uiNotice.value = message }
+    fun showNotice(message: String) { _uiNotice.value = UiNotice.Message(message) }
     fun purgeExpiredTrashIfNeeded() {
         val nowElapsedMs = SystemClock.elapsedRealtime()
         if (lastTrashPurgeAtElapsedMs != Long.MIN_VALUE &&
@@ -892,7 +894,7 @@ class LuxyVpnViewModel internal constructor(
         schedule: SubscriptionRefreshSchedule
     ): ImportSummary = importInput {
         tunnelManager.whileDisconnectedForQrImport { importer.importQr(prepared, names, schedule) }
-            ?: ImportSummary(failures = listOf(IMPORT_CONNECTED))
+            ?: ImportSummary(failures = listOf(Message(IMPORT_CONNECTED)))
     }
 
     suspend fun importDeepLinkUriAsync(uri: Uri): ImportSummary = importInput {
@@ -900,7 +902,7 @@ class LuxyVpnViewModel internal constructor(
             val text = withContext(Dispatchers.IO) {
                 app.contentResolver.openInputStream(uri)?.use(ImportInput::readText)
             }
-            if (text.isNullOrBlank()) ImportSummary(failures = listOf("Could not read the imported file"))
+            if (text.isNullOrBlank()) ImportSummary(failures = listOf(Message("Could not read the imported file")))
             else importer.importText(text)
         } else importer.importText(uri.toString())
     }
@@ -973,13 +975,13 @@ class LuxyVpnViewModel internal constructor(
 
     private suspend fun importInput(block: suspend () -> ImportSummary): ImportSummary {
         if (!operation.tryLock()) {
-            return ImportSummary(failures = listOf("Wait for the current operation to finish"))
-                .also { showNotice(it.failures.single()) }
+            showNotice(RESTORE_BUSY)
+            return ImportSummary(failures = listOf(Message(RESTORE_BUSY)))
         }
         try {
             if (telemetry.value.connectionState !in setOf(ConnectionState.DISCONNECTED, ConnectionState.ERROR)) {
-                return ImportSummary(failures = listOf(IMPORT_CONNECTED))
-                    .also { showNotice(it.failures.single()) }
+                showNotice(IMPORT_CONNECTED)
+                return ImportSummary(failures = listOf(Message(IMPORT_CONNECTED)))
             }
             _isImporting.value = true
             val summary = try {
@@ -987,27 +989,12 @@ class LuxyVpnViewModel internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: ImportTooLargeException) {
-                ImportSummary(failures = listOf(ImportInput.TOO_LARGE))
+                ImportSummary(failures = listOf(Message(ImportInput.TOO_LARGE)))
             } catch (_: Exception) {
-                ImportSummary(failures = listOf("Could not read or save the imported configuration"))
+                ImportSummary(failures = listOf(Message("Could not read or save the imported configuration")))
             }
             rescheduleSubscriptionRefreshAlarms()
-            if (summary.profiles > 0 && summary.duplicates == 0 && summary.failures.isEmpty() && summary.notes.isEmpty()) {
-                showNotice("Imported ${summary.profiles} server(s)")
-            } else {
-                showNotice(buildString {
-                    if (summary.profiles > 0) append("Imported ${summary.profiles} server(s)")
-                    else if (summary.duplicates > 0) append("Skipped ${summary.duplicates} duplicate(s)")
-                    else append("Nothing imported")
-                    if (summary.profiles > 0 && summary.duplicates > 0) {
-                        append(", skipped ${summary.duplicates} duplicate(s)")
-                    }
-                    if (summary.failures.isNotEmpty()) {
-                        append(". Rejected ${summary.failures.size}: ${summary.failures.first()}")
-                    }
-                    if (summary.notes.isNotEmpty()) append(". Ignored unsafe or app-managed configuration directives")
-                })
-            }
+            _uiNotice.value = UiNotice.Import(summary)
             return summary
         } finally {
             _isImporting.value = false

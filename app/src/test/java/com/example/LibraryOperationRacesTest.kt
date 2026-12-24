@@ -13,6 +13,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.core.BatchParseReport
 import com.example.core.CountryDetector
 import com.example.core.DirectRoutingMode
+import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
 import com.example.core.LuxyBackupManager
 import com.example.core.SubscriptionFetchResult
@@ -357,7 +358,10 @@ class LibraryOperationRacesTest {
                 CompletableDeferred<SubscriptionFetchResult>().await()
             }
             val tooMany = (0..ImportInput.MAX_SUBSCRIPTION_URLS).joinToString("\n") { "https://example.test/$it" }
-            assertEquals(listOf(ImportInput.TOO_MANY_URLS), importer.importText(tooMany).failures)
+            assertEquals(
+                listOf(Message(ImportInput.TOO_MANY_URLS)),
+                importer.importText(tooMany).failures
+            )
             assertEquals(0, starts.get())
             val pending = async { importer.importText("${feed.url}\nhttps://example.test/second") }
             withTimeout(5_000) { fetching.await() }

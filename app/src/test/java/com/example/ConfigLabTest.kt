@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.core.Base64Compat
+import com.example.core.ProxyParseResult
+import com.example.core.ProxyRejectionReason
 import com.example.core.ProxyUriParser
 import com.example.data.import.LinkImporter
 import com.example.data.local.ServerProfileEntity
@@ -11,7 +13,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -32,6 +33,8 @@ class ConfigLabTest {
         ProxyProtocol.SOCKS to "socks5://user:pass@socks.example.com:1080"
     )
 
+    private fun parse(link: String) = (ProxyUriParser.parseSingleProxyUri(link) as ProxyParseResult.Success).profile
+
     @Test
     fun theLabCoversExactlyTheSupportedProtocols() {
         assertEquals(LinkImporter.compilableProtocols, samples.keys)
@@ -40,7 +43,7 @@ class ConfigLabTest {
     @Test
     fun everySupportedUriCompilesToItsOfficialOutbound() {
         for ((protocol, link) in samples) {
-            val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(link))
+            val node = parse(link)
             val compiled = compileTestTunnelConfig(node, settings)
             val outbounds = compiled.getJSONArray("outbounds")
             assertEquals(protocol.name.lowercase(), outbounds.getJSONObject(0).getString("protocol"))
@@ -52,7 +55,7 @@ class ConfigLabTest {
     fun socksTlsJsonSharesWithTheSameCompiledOutbound() {
         val imported = socksTlsProfile()
         val withStaleUri = imported.copy(rawUri = "socks://socks.example.com:443")
-        val shared = requireNotNull(ProxyUriParser.parseSingleProxyUri(ProxyUriParser.toShareUri(withStaleUri)))
+        val shared = parse(ProxyUriParser.toShareUri(withStaleUri))
 
         assertEquals(SecurityType.TLS.name, shared.security)
         assertEquals("tls.example.com", shared.sni)
@@ -102,13 +105,17 @@ class ConfigLabTest {
         )
         assertEquals(ProxyProtocol.entries.toSet() - samples.keys, links.keys)
         for ((protocol, link) in links) {
-            assertNull("$protocol must not enter the connection pool", ProxyUriParser.parseSingleProxyUri(link))
+            assertEquals(
+                "$protocol must not enter the connection pool",
+                ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_PROTOCOL),
+                ProxyUriParser.parseSingleProxyUri(link)
+            )
         }
     }
 
     @Test
     fun rawVlessAndTrojanRemainRejectedRegardlessOfFormerOptIns() {
-        val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(samples.getValue(ProxyProtocol.VLESS)))
+        val node = parse(samples.getValue(ProxyProtocol.VLESS))
         for (protocol in listOf(ProxyProtocol.VLESS, ProxyProtocol.TROJAN)) {
             val failure = runCatching {
                 compileTestTunnelConfig(
@@ -129,10 +136,10 @@ class ConfigLabTest {
         for (mode in listOf("native", "xorpub", "random")) {
             for (rtt in listOf("0rtt", "1rtt")) {
                 val encryption = "mlkem768x25519plus.$mode.$rtt.$key"
-                val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(
+                val node = parse(
                     "vless://$uuid@vless.example.com:443?security=none&type=tcp&headerType=none" +
                         "&flow=xtls-rprx-vision&encryption=$encryption"
-                ))
+                )
                 val config = compileTestTunnelConfig(node)
                 val outbound = config.getJSONArray("outbounds").getJSONObject(0)
                 assertEquals(encryption, outbound.getJSONObject("settings").getJSONArray("vnext")
@@ -145,14 +152,16 @@ class ConfigLabTest {
 
     @Test
     fun malformedVlessEncryptionCannotEnterParserOrCompiler() {
-        val node = requireNotNull(ProxyUriParser.parseSingleProxyUri(samples.getValue(ProxyProtocol.VLESS)))
+        val node = parse(samples.getValue(ProxyProtocol.VLESS))
         for (encryption in listOf(
             "mlkem768x25519plus.native.1rtt." + "A".repeat(1578),
             "mlkem768x25519plus.xorpub.0rtt.short",
             "mlkem768x25519plus.xorpub.0rtt." + "!".repeat(43), "unknown"
         )) {
-            assertNull(ProxyUriParser.parseSingleProxyUri(
-                "vless://$uuid@vless.example.com:443?security=tls&encryption=$encryption"))
+            assertEquals(
+                ProxyParseResult.Failure(ProxyRejectionReason.UNSUPPORTED_ENCRYPTION),
+                ProxyUriParser.parseSingleProxyUri("vless://$uuid@vless.example.com:443?security=tls&encryption=$encryption")
+            )
             assertTrue(runCatching {
                 compileTestTunnelConfig(node.copy(encryption = encryption), settings)
             }.isFailure)
@@ -161,9 +170,9 @@ class ConfigLabTest {
 
     @Test
     fun visionUdp443PacketEncodingXudpAndXhttpModesSurviveImportAndCompilation() {
-        val visionUdp = requireNotNull(ProxyUriParser.parseSingleProxyUri(
+        val visionUdp = parse(
             "vless://$uuid@vless.example.com:443?security=reality&type=tcp&pbk=test-pbk&sni=www.cloudflare.com&flow=xtls-rprx-vision-udp443&packetEncoding=xudp"
-        ))
+        )
         val visionConfig = compileTestTunnelConfig(visionUdp)
         val visionUser = visionConfig.getJSONArray("outbounds").getJSONObject(0)
             .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
@@ -172,12 +181,12 @@ class ConfigLabTest {
         assertEquals("xudp", visionUser.getString("packetEncoding"))
         val visionRoundTrip = ProxyUriParser.toShareUri(visionUdp.copy(rawUri = ""))
         assertTrue(visionRoundTrip.contains("packetEncoding=xudp"))
-        assertEquals(visionUdp.flow, ProxyUriParser.parseSingleProxyUri(visionRoundTrip)?.flow)
+        assertEquals(visionUdp.flow, parse(visionRoundTrip).flow)
 
         for (mode in listOf("auto", "packet-up", "stream-up", "stream-one")) {
-            val xhttpNode = requireNotNull(ProxyUriParser.parseSingleProxyUri(
+            val xhttpNode = parse(
                 "vless://$uuid@xhttp.example.com:443?security=tls&type=xhttp&path=%2Fxhttp&mode=$mode"
-            ))
+            )
             val xhttpConfig = compileTestTunnelConfig(xhttpNode)
             assertEquals(
                 mode,

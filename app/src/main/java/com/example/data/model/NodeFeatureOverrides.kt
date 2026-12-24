@@ -81,7 +81,8 @@ data class NodeFeatureOverrides(
     val mixedCaseSni: TriState = TriState.INHERIT,
     val packetEncoding: String = "",
     val spiderX: String = "",
-    val xhttpMode: String = ""
+    val xhttpMode: String = "",
+    val grpcMultiMode: Boolean = false
 ) {
     fun isEmpty(): Boolean =
         mux == TriState.INHERIT && muxConcurrency == 0 &&
@@ -92,7 +93,7 @@ data class NodeFeatureOverrides(
             noise == TriState.INHERIT && noiseType.isBlank() && noisePacketSize.isBlank() && noiseDelayMs.isBlank() &&
             tlsPadding == TriState.INHERIT && tcpFastOpen == TriState.INHERIT &&
             allowUnencryptedVless == TriState.INHERIT && mixedCaseSni == TriState.INHERIT &&
-            packetEncoding.isBlank() && spiderX.isBlank() && xhttpMode.isBlank()
+            packetEncoding.isBlank() && spiderX.isBlank() && xhttpMode.isBlank() && !grpcMultiMode
     fun encode(): String {
         if (isEmpty()) return ""
         return JSONObject().apply {
@@ -119,6 +120,7 @@ data class NodeFeatureOverrides(
             putIfSet("packetEncoding", packetEncoding)
             putIfSet("spiderX", spiderX)
             putIfSet("xhttpMode", xhttpMode)
+            if (grpcMultiMode) put("grpcMultiMode", true)
         }.toString()
     }
 
@@ -154,7 +156,8 @@ data class NodeFeatureOverrides(
                     mixedCaseSni = TriState.parse(json.optString("mixedCaseSni")),
                     packetEncoding = json.optString("packetEncoding"),
                     spiderX = json.optString("spiderX"),
-                    xhttpMode = json.optString("xhttpMode")
+                    xhttpMode = json.optString("xhttpMode"),
+                    grpcMultiMode = json.optBoolean("grpcMultiMode", false)
                 )
             } catch (_: Exception) {
                 NodeFeatureOverrides()

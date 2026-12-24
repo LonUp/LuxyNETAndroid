@@ -4,11 +4,17 @@ import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.Base64Compat
+import com.example.core.ImportFailure
+import com.example.core.ImportFailure.Message
+import com.example.core.ImportInput
+import com.example.core.ProxyRejectionReason
+import com.example.core.ProxyUriParser
 import com.example.data.import.ImportSummary
 import com.example.data.import.ProfileImporter
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.SubscriptionEntity
+import com.example.data.model.NodeFeatureOverrides
 import com.example.data.model.StabilitySettings
 import com.example.data.repository.LuxyVpnRepository
 import java.util.concurrent.CountDownLatch
@@ -309,9 +315,49 @@ class MinimalImportTest {
     @Test fun mixedImportStoresRealNodesAndReportsUnsupportedEntries() = runBlocking {
         val summary = importer.importText("$first\nhy2://secret@unsupported.example:443\n$second")
         assertEquals(2, summary.profiles)
-        assertEquals(1, summary.failures.size)
+        assertEquals(listOf(ImportFailure.Link(2, ProxyRejectionReason.UNSUPPORTED_PROTOCOL)), summary.failures)
         assertEquals(setOf("one.example", "two.example"), repository.getAllProfiles().map { it.address }.toSet())
         assertFalse(repository.getSettings().experimentalModeEnabled)
+    }
+
+    @Test fun manualImportDeduplicatesGrpcGunButPreservesMultiAndDistinctSpiderPaths() = runBlocking {
+        val base = first.substringBefore('?') + "?type=grpc&security=reality&pbk=fixture-key&serviceName=tunnel"
+        val links = listOf(
+            base, "$base&mode=%20GUN%20&spx=%2F&encryption=NONE#Equivalent",
+            "$base&mode=multi", "$base&mode=multi&spx=%2Fother"
+        ).joinToString("\n")
+        val summary = importer.importText(links)
+        assertEquals(ImportSummary(profiles = 3, duplicates = 1), summary)
+
+        val stored = repository.getAllProfiles()
+        val features = stored.map { NodeFeatureOverrides.decode(it.featureOverrides) }.toSet()
+        assertEquals(setOf(
+            NodeFeatureOverrides(), NodeFeatureOverrides(grpcMultiMode = true),
+            NodeFeatureOverrides(grpcMultiMode = true, spiderX = "/other")
+        ), features)
+        assertEquals(3, stored.map { it.canonicalFingerprint }.toSet().size)
+        val reimport = stored.joinToString("\n") { ProxyUriParser.toShareUri(it.copy(rawUri = "")) }
+        assertEquals(ImportSummary(duplicates = 3), importer.importText(reimport))
+        assertEquals(3, repository.getAllProfiles().size)
+    }
+
+    @Test fun subscriptionPreservesTypedRejectionsOnPhysicalLinesInDecodedFeed() = runBlocking {
+        val decoded = "\r\n$first&insecure=true\r\n$second"
+        server.enqueue(MockResponse().setBody(Base64Compat.encodeToString(decoded.toByteArray())))
+        val summary = importer.importSubscriptionUrl(server.url("/typed-errors").toString())
+        assertEquals(1, summary.profiles)
+        assertEquals(1, summary.invalid)
+        assertEquals(listOf(ImportFailure.Link(2, ProxyRejectionReason.TLS_VERIFICATION_DISABLED)), summary.failures)
+        assertEquals("two.example", repository.getAllProfiles().single().address)
+    }
+
+    @Test fun aFeedWithNoUsableLinksReportsItsTypedFailureWithoutBeingSaved() = runBlocking {
+        server.enqueue(MockResponse().setBody("\r\n$first&insecure=true"))
+        val summary = importer.importText(server.url("/rejected-feed").toString())
+        assertEquals(0, summary.profiles)
+        assertEquals(1, summary.invalid)
+        assertEquals(listOf(ImportFailure.Link(2, ProxyRejectionReason.TLS_VERIFICATION_DISABLED)), summary.failures)
+        assertTrue(repository.getAllSubscriptions().isEmpty())
     }
 
     @Test fun oversizedSubscriptionResponseCannotOverwriteExistingNodes() = runBlocking {
@@ -320,11 +366,11 @@ class MinimalImportTest {
         importer.importText(url)
         val original = repository.getAllProfiles()
         server.enqueue(MockResponse().setBody(second)
-            .setHeader("Content-Length", com.example.core.ImportInput.MAX_BYTES + 1))
+            .setHeader("Content-Length", ImportInput.MAX_BYTES + 1))
         val rejected = importer.importText(url)
         assertEquals(0, rejected.profiles)
         assertEquals(0, rejected.subscriptions)
-        assertTrue(rejected.failures.contains(com.example.core.ImportInput.TOO_LARGE))
+        assertEquals(listOf(Message(ImportInput.TOO_LARGE)), rejected.failures)
         assertEquals(original, repository.getAllProfiles())
     }
 
@@ -505,7 +551,7 @@ class MinimalImportTest {
     @Test fun importSubscriptionUrlValidatesPreservesCustomNameAndDeduplicates() = runBlocking {
         val invalid = importer.importSubscriptionUrl("vless://11111111-2222-3333-4444-555555555555@one.example:443")
         assertEquals(0, invalid.subscriptions)
-        assertEquals(listOf("Invalid HTTP(S) subscription URL"), invalid.failures)
+        assertEquals(listOf(Message("Invalid HTTP(S) subscription URL")), invalid.failures)
         assertTrue(repository.getAllSubscriptions().isEmpty())
 
         val url = server.url("/custom-sub").toString()
@@ -528,14 +574,14 @@ class MinimalImportTest {
     @Test fun cleartextPublicSubscriptionUrlsAreRejectedAtEveryBoundary() = runBlocking {
         // Direct import of a public http:// URL.
         val direct = importer.importSubscriptionUrl("http://subs.example.net/base64-list")
-        assertEquals(listOf("Subscription URL must use HTTPS"), direct.failures)
+        assertEquals(listOf(Message("Subscription URL must use HTTPS")), direct.failures)
         assertTrue(repository.getAllSubscriptions().isEmpty())
 
         // Via LinkImporter (clipboard / file / SEND import path).
         val viaText = importer.importText("http://subs.example.net/base64-list")
         assertEquals(0, viaText.profiles)
         assertEquals(0, viaText.subscriptions)
-        assertTrue(viaText.failures.contains("Subscription URL must use HTTPS"))
+        assertEquals(listOf(Message("Subscription URL must use HTTPS")), viaText.failures)
         assertTrue(repository.getAllSubscriptions().isEmpty())
 
         // Editing an existing subscription to a public http:// URL.
@@ -564,7 +610,7 @@ class MinimalImportTest {
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "http://public.example/feed"))
         val rejected = importer.importSubscriptionUrl(server.url("/blocked").toString())
         assertEquals(0, rejected.subscriptions)
-        assertEquals(listOf("Subscription URL must use HTTPS"), rejected.failures)
+        assertEquals(listOf(Message("Subscription URL must use HTTPS")), rejected.failures)
         assertEquals(3, server.requestCount)
         assertEquals(server.url("/local").toString(), repository.getAllSubscriptions().single().url)
     }

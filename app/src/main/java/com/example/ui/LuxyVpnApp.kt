@@ -136,6 +136,7 @@ fun LuxyVpnApp(
     val snackbar = remember { SnackbarHostState() }
     val trafficSnackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]
     val language = locale.language
     val emptyClipboard = stringResource(R.string.minimal_empty_clipboard)
@@ -159,7 +160,7 @@ fun LuxyVpnApp(
     LaunchedEffect(notice, language, showTrafficRules) {
         val message = notice ?: return@LaunchedEffect
         val host = if (showTrafficRules) trafficSnackbar else snackbar
-        host.showSnackbar(UiText.translate(language, message), duration = SnackbarDuration.Long)
+        host.showSnackbar(UiText.render(context, message), duration = SnackbarDuration.Long)
         if (viewModel.uiNotice.value == message) viewModel.clearUiNotice()
     }
     pendingTargetSwitch?.let { pending ->
@@ -310,7 +311,6 @@ fun LuxyVpnApp(
         selectedCountryCode != null -> matchingCountsByCountry[selectedCountryCode] ?: 0
         else -> eligibleProfiles.size
     }
-    val context = LocalContext.current
     LaunchedEffect(serverCount > 0, language) { LuxyVpnTileService.requestRefresh(context) }
     MinimalHome(
         state = state,

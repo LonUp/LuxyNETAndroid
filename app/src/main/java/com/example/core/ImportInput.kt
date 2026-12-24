@@ -14,6 +14,14 @@ object ImportInput {
     const val TOO_MANY_URLS = "Import contains too many subscription URLs"
     private const val MAX_JSON_DEPTH = 32
 
+    internal fun trimEntry(text: String): String =
+        text.trim { it.isWhitespace() || it.category == CharCategory.FORMAT }
+
+    /** Keep physical line indices before removing blank lines and comments. */
+    internal fun entries(text: String): Sequence<IndexedValue<String>> =
+        text.lineSequence().map(::trimEntry).withIndex()
+            .filter { (_, line) -> line.isNotEmpty() && !line.startsWith("#") && !line.startsWith("//") }
+
     fun isWithinLimit(text: String): Boolean {
         if (text.length <= MAX_BYTES / 3) return true
         if (text.length > MAX_BYTES) return false

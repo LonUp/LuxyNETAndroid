@@ -11,7 +11,9 @@ import java.util.Locale
 /** The minimal client's allowlist, independent of any previously persisted experimental opt-in. */
 object ClientPolicy {
     private val transports = setOf("TCP", "WS", "GRPC", "HTTPUPGRADE", "XHTTP")
-    private val xhttpModes = setOf("auto", "packet-up", "stream-up", "stream-one")
+    internal val xhttpModes = setOf("auto", "packet-up", "stream-up", "stream-one")
+    private val realityTransports = setOf("TCP", "XHTTP", "GRPC")
+    private val visionFlows = setOf("xtls-rprx-vision", "xtls-rprx-vision-udp443")
     private val securities = setOf("NONE", "TLS", "REALITY")
     private val defaultFeatures = NodeFeatureOverrides()
     private val vmessCiphers = setOf("auto", "aes-128-gcm", "chacha20-poly1305")
@@ -23,6 +25,7 @@ object ClientPolicy {
     // Official Xray v26.11.9 accepts protocol encryption independently of TLS.
     // Never lowercase case-sensitive public-key material.
     private fun hasVlessEncryption(value: String): Boolean {
+        if (value != value.trim()) return false
         val parts = value.split('.')
         if (parts.size < 4 || parts[0] != "mlkem768x25519plus" ||
             parts[1] !in setOf("native", "xorpub", "random") ||
@@ -40,42 +43,93 @@ object ClientPolicy {
         return keys > 0 && parts.last().length >= 20
     }
 
-    fun isSupported(profile: ServerProfileEntity): Boolean {
+    internal fun canonicalVlessEncryption(value: String): String {
+        return if (value.isBlank() || value.trim().equals("none", ignoreCase = true)) "none" else value
+    }
+
+    fun isSupported(profile: ServerProfileEntity): Boolean = rejectionReason(profile) == null
+
+    fun rejectionReason(profile: ServerProfileEntity): ProxyRejectionReason? {
         val protocol = profile.protocol.trim().uppercase(Locale.ROOT)
-        val transport = profile.transport.trim().uppercase(Locale.ROOT)
+        val transport = when (val value = profile.transport.trim().uppercase(Locale.ROOT)) {
+            "RAW" -> "TCP"
+            "SPLITHTTP" -> "XHTTP"
+            "WEBSOCKET" -> "WS"
+            else -> value
+        }
         val security = profile.security.trim().uppercase(Locale.ROOT)
-        if (profile.address.isBlank() || profile.address.any { it.isWhitespace() || it == '/' } ||
-            profile.port !in 1..65535) return false
-        if (protocol != "SOCKS" && profile.uuidOrPassword.isBlank()) return false
-        if (profile.isLocked && profile.vaultExpiresAtMs?.let { it <= System.currentTimeMillis() } == true) return false
-        val encryption = profile.encryption.trim().lowercase(Locale.ROOT)
-        if (transport !in transports || security !in securities) return false
-        if (profile.allowInsecure || profile.fingerprint.equals("unsafe", ignoreCase = true)) return false
-        if (profile.finalMask.isNotBlank() && !profile.finalMask.equals("none", ignoreCase = true)) return false
-        if (profile.echConfigList.isNotBlank() || profile.mldsa65Verify.isNotBlank()) return false
-        if (profile.echForceQuery.isNotBlank() && !profile.echForceQuery.equals("none", ignoreCase = true)) return false
+        if (profile.address.isBlank()) return ProxyRejectionReason.MISSING_HOST
+        if (profile.address.any { it.isWhitespace() || it.isISOControl() || it == '/' || it == '@' }) {
+            return ProxyRejectionReason.INVALID_HOST
+        }
+        if (profile.port !in 1..65535) return ProxyRejectionReason.INVALID_PORT
+        if (protocol != "SOCKS" && profile.uuidOrPassword.isBlank()) return ProxyRejectionReason.MISSING_CREDENTIAL
+        if (profile.isLocked && profile.vaultExpiresAtMs?.let { it <= System.currentTimeMillis() } == true) {
+            return ProxyRejectionReason.PROFILE_EXPIRED
+        }
+        if (transport !in transports) return ProxyRejectionReason.UNSUPPORTED_TRANSPORT
+        if (security !in securities) return ProxyRejectionReason.UNSUPPORTED_SECURITY
+        if (profile.allowInsecure) return ProxyRejectionReason.TLS_VERIFICATION_DISABLED
+        if (profile.fingerprint.trim().equals("unsafe", ignoreCase = true)) {
+            return ProxyRejectionReason.UNSUPPORTED_FINGERPRINT
+        }
+        if (profile.finalMask.isNotBlank() && !profile.finalMask.equals("none", ignoreCase = true)) {
+            return ProxyRejectionReason.UNSUPPORTED_FINAL_MASK
+        }
+        if (profile.echConfigList.isNotBlank() ||
+            (profile.echForceQuery.isNotBlank() && !profile.echForceQuery.equals("none", ignoreCase = true))
+        ) return ProxyRejectionReason.UNSUPPORTED_ECH
+        if (profile.mldsa65Verify.isNotBlank()) return ProxyRejectionReason.UNSUPPORTED_REALITY_PQV
+
         val features = if (profile.featureOverrides.isBlank()) defaultFeatures
             else NodeFeatureOverrides.decode(profile.featureOverrides)
         if (features.fragment == TriState.ON || features.realityFragment == TriState.ON ||
             features.ech == TriState.ON || features.failClosedEch == TriState.ON ||
             features.noise == TriState.ON || features.tlsPadding == TriState.ON ||
-            features.allowUnencryptedVless == TriState.ON || features.mixedCaseSni == TriState.ON) return false
-        if (features.packetEncoding.isNotBlank() && features.packetEncoding != "xudp") return false
-        if (features.xhttpMode.isNotBlank() && (transport != "XHTTP" || features.xhttpMode !in xhttpModes)) return false
-        if (security == "REALITY" && (protocol != "VLESS" || transport != "TCP" || profile.publicKey.isBlank())) return false
-        if (profile.flow.isNotBlank() &&
-            (protocol != "VLESS" || transport != "TCP" ||
-                (profile.flow != "xtls-rprx-vision" && profile.flow != "xtls-rprx-vision-udp443"))) return false
+            features.allowUnencryptedVless == TriState.ON || features.mixedCaseSni == TriState.ON
+        ) return ProxyRejectionReason.UNSUPPORTED_PROFILE_OPTION
+        if (features.packetEncoding.isNotBlank() && features.packetEncoding != "xudp") {
+            return ProxyRejectionReason.UNSUPPORTED_PACKET_ENCODING
+        }
+        if (features.xhttpMode.isNotBlank() && (transport != "XHTTP" || features.xhttpMode !in xhttpModes)) {
+            return ProxyRejectionReason.UNSUPPORTED_XHTTP_MODE
+        }
+        if (features.grpcMultiMode && transport != "GRPC") return ProxyRejectionReason.UNSUPPORTED_GRPC_MODE
+        if (security == "REALITY") {
+            if (protocol != "VLESS" || transport !in realityTransports) {
+                return ProxyRejectionReason.UNSUPPORTED_REALITY_TRANSPORT
+            }
+            if (profile.publicKey.isBlank()) return ProxyRejectionReason.MISSING_REALITY_KEY
+        } else if (features.spiderX.isNotBlank()) {
+            return ProxyRejectionReason.REALITY_OPTION_REQUIRES_REALITY
+        }
+        if (features.spiderX.isNotBlank() &&
+            (!features.spiderX.startsWith('/') || features.spiderX.any { it.isISOControl() })
+        ) return ProxyRejectionReason.INVALID_REALITY_SPIDER_PATH
+
+        if (profile.flow.isNotBlank()) {
+            if (protocol != "VLESS" || profile.flow !in visionFlows) return ProxyRejectionReason.UNSUPPORTED_FLOW
+            if (transport != "TCP") return ProxyRejectionReason.VISION_REQUIRES_RAW
+        }
         return when (protocol) {
-            "VLESS" -> if (encryption.isEmpty() || encryption == "none") {
-                security == "TLS" || security == "REALITY"
-            } else hasVlessEncryption(profile.encryption.trim())
-            "VMESS" -> (encryption.ifBlank { "auto" } in vmessCiphers) && security != "REALITY"
-            "TROJAN" -> security == "TLS"
-            "SHADOWSOCKS" -> encryption in shadowsocksCiphers && security != "REALITY"
+            "VLESS" -> {
+                val value = canonicalVlessEncryption(profile.encryption)
+                when {
+                    value == "none" && security == "NONE" -> ProxyRejectionReason.UNENCRYPTED_VLESS
+                    value != "none" && !hasVlessEncryption(value) -> ProxyRejectionReason.UNSUPPORTED_ENCRYPTION
+                    else -> null
+                }
+            }
+            "VMESS" -> ProxyRejectionReason.UNSUPPORTED_ENCRYPTION.takeUnless {
+                profile.encryption.trim().lowercase(Locale.ROOT).ifBlank { "auto" } in vmessCiphers
+            }
+            "TROJAN" -> ProxyRejectionReason.UNSUPPORTED_SECURITY.takeUnless { security == "TLS" }
+            "SHADOWSOCKS" -> ProxyRejectionReason.UNSUPPORTED_ENCRYPTION.takeUnless {
+                profile.encryption.trim().lowercase(Locale.ROOT) in shadowsocksCiphers
+            }
             // SOCKS follows the imported proxy semantics; it does not claim to encrypt payloads.
-            "SOCKS" -> security != "REALITY" && transport == "TCP"
-            else -> false
+            "SOCKS" -> ProxyRejectionReason.UNSUPPORTED_TRANSPORT.takeUnless { transport == "TCP" }
+            else -> ProxyRejectionReason.UNSUPPORTED_PROTOCOL
         }
     }
 

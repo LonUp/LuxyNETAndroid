@@ -6,6 +6,7 @@ import com.example.data.model.ProxyProtocol
 import com.example.data.model.SecurityType
 import com.example.data.model.SourceType
 import com.example.data.model.TransportType
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -16,15 +17,24 @@ data class BatchParseReport(
     val totalParsed: Int,
     val trimmedCount: Int,
     val strippedDirectives: List<String>,
-    val failures: List<String> = emptyList()
+    val failures: List<ImportFailure> = emptyList()
 )
 
+sealed interface ProxyParseResult {
+    data class Success(val profile: ServerProfileEntity) : ProxyParseResult
+    data class Failure(val reason: ProxyRejectionReason) : ProxyParseResult
+}
+
 object ProxyUriParser {
+    private class RejectedLink(val reason: ProxyRejectionReason) : RuntimeException(null, null, false, false)
+
+    private fun reject(reason: ProxyRejectionReason): Nothing = throw RejectedLink(reason)
 
     private data class UrlParts(
         val host: String,
         val port: Int?,
         val userInfo: String,
+        val rawPath: String,
         val rawQuery: String,
         val rawFragment: String
     )
@@ -42,10 +52,13 @@ object ProxyUriParser {
     }
 
     private fun urlDecode(value: String): String = try {
-        URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+        decodeUriComponent(value)
     } catch (_: Exception) {
         value
     }
+
+    private fun decodeUriComponent(value: String): String =
+        URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
 
     private fun urlEncode(value: String): String = try {
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
@@ -56,38 +69,21 @@ object ProxyUriParser {
     private fun formatHost(host: String): String =
         if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
 
-    private fun splitHostPort(input: String): Pair<String, Int>? {
-        if (input.startsWith("[")) {
-            val closeIdx = input.indexOf(']')
-            if (closeIdx <= 1) return null
-            val host = input.substring(1, closeIdx)
-            val portStr = input.substring(closeIdx + 1).removePrefix(":")
-            val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            return host to port
-        }
-        val colonIdx = input.lastIndexOf(':')
-        if (colonIdx <= 0) return null
-        val host = input.substring(0, colonIdx)
-        val port = input.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        return host to port
-    }
-
-    private fun parseQueryParams(rawQuery: String?, caseInsensitive: Boolean = false): Map<String, String> {
-        if (rawQuery.isNullOrBlank()) return emptyMap()
+    private fun parseQueryParams(rawQuery: String): Map<String, String> {
         val out = linkedMapOf<String, String>()
         for (pair in rawQuery.split('&')) {
-            val idx = pair.indexOf('=')
-            if (idx <= 0) continue
-            val k = urlDecode(pair.substring(0, idx))
-            val v = urlDecode(pair.substring(idx + 1))
-            out[if (caseInsensitive) k.lowercase() else k] = v
+            if (pair.isBlank()) continue
+            val key = decodeUriComponent(pair.substringBefore('='))
+            if (key.isBlank()) reject(ProxyRejectionReason.MALFORMED_LINK)
+            val value = decodeUriComponent(pair.substringAfter('=', ""))
+            if (out.put(key, value) != null) reject(ProxyRejectionReason.CONFLICTING_QUERY_OPTIONS)
         }
         return out
     }
 
-    private fun parseUrlParts(raw: String): UrlParts? {
+    private fun parseUrlParts(raw: String): UrlParts {
         val schemeEnd = raw.indexOf("://")
-        if (schemeEnd < 0) return null
+        if (schemeEnd < 0) reject(ProxyRejectionReason.MALFORMED_LINK)
         val withoutScheme = raw.substring(schemeEnd + 3)
         val hashIdx = withoutScheme.indexOf('#')
         val rawFragment = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else ""
@@ -97,35 +93,50 @@ object ProxyUriParser {
         val authorityAndPath = if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash
         val slashIdx = authorityAndPath.indexOf('/')
         val authority = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+        val rawPath = if (slashIdx >= 0) authorityAndPath.substring(slashIdx + 1) else ""
 
         val atIdx = authority.lastIndexOf('@')
         val userInfo = if (atIdx >= 0) authority.substring(0, atIdx) else ""
         val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
-        if (hostPort.isEmpty()) return null
+        val (host, port) = parseHostPort(hostPort)
+        return UrlParts(host, port, userInfo, rawPath, rawQuery, rawFragment)
+    }
 
-        var host = ""
-        var port: Int? = null
+    private fun parseHostPort(hostPort: String): Pair<String, Int?> {
+        if (hostPort.isEmpty()) reject(ProxyRejectionReason.MISSING_HOST)
+
+        val host: String
+        val port: Int?
         if (hostPort.startsWith("[")) {
             val closeIdx = hostPort.indexOf(']')
-            if (closeIdx <= 1) return null
+            if (closeIdx <= 1) reject(ProxyRejectionReason.INVALID_HOST)
             host = hostPort.substring(1, closeIdx)
+            if (':' !in host) reject(ProxyRejectionReason.INVALID_HOST)
             val rest = hostPort.substring(closeIdx + 1)
-            if (rest.isNotEmpty()) {
-                if (!rest.startsWith(":")) return null
-                port = rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            port = if (rest.isEmpty()) null else {
+                if (!rest.startsWith(":")) reject(ProxyRejectionReason.INVALID_HOST)
+                parsePort(rest.substring(1))
             }
         } else {
-            val colonIdx = hostPort.lastIndexOf(':')
-            if (colonIdx > 0) {
+            val colonIdx = hostPort.indexOf(':')
+            if (colonIdx != hostPort.lastIndexOf(':')) reject(ProxyRejectionReason.IPV6_NEEDS_BRACKETS)
+            if (colonIdx >= 0) {
                 host = hostPort.substring(0, colonIdx)
-                port = hostPort.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                port = parsePort(hostPort.substring(colonIdx + 1))
             } else {
                 host = hostPort
+                port = null
             }
         }
-        if (host.isEmpty() || host.any { it.isWhitespace() } || host.contains('@')) return null
-        return UrlParts(host, port, userInfo, rawQuery, rawFragment)
+        if (host.isEmpty()) reject(ProxyRejectionReason.MISSING_HOST)
+        if (host.any { it.isWhitespace() || it.isISOControl() || it == '@' || it == '[' || it == ']' || it == '/' }) {
+            reject(ProxyRejectionReason.INVALID_HOST)
+        }
+        return host to port
     }
+
+    private fun parsePort(raw: String): Int =
+        raw.toIntOrNull()?.takeIf { it in 1..65535 } ?: reject(ProxyRejectionReason.INVALID_PORT)
 
 
     private fun parseVmess(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
@@ -173,68 +184,151 @@ object ProxyUriParser {
         )
     }
 
+    private val vlessAndTrojanParams = setOf(
+        "encryption", "type", "security", "sni", "alpn", "fp", "pbk", "sid", "spx",
+        "path", "host", "serviceName", "flow", "allowInsecure", "insecure", "cs", "cipherSuites",
+        "fm", "finalMask", "finalmask", "ech", "echConfigList", "echForceQuery", "pqv", "mldsa65Verify",
+        "headerType", "mode", "authority", "packetEncoding", "extra", "pcs", "vcn"
+    )
+    private val emptyJsonObject = Regex("""\{[ \t\r\n]*}""")
+    private val pathTransports = setOf(TransportType.WS, TransportType.HTTPUPGRADE, TransportType.XHTTP)
+
+    private fun Map<String, String>.option(key: String): String? = get(key)?.takeUnless(String::isBlank)
+
+    private fun Map<String, String>.alias(key: String, alternate: String): String {
+        val primary = option(key)
+        val secondary = option(alternate)
+        if (primary != null && secondary != null && primary != secondary) {
+            reject(ProxyRejectionReason.CONFLICTING_QUERY_OPTIONS)
+        }
+        return (primary ?: secondary).orEmpty()
+    }
+
+    private fun disablesTlsVerification(params: Map<String, String>): Boolean {
+        val flags = listOfNotNull(params["allowInsecure"], params["insecure"])
+            .map { it.trim().lowercase(Locale.ROOT) }
+        if (flags.any { it == "1" || it == "true" }) return true
+        if (flags.any { it !in setOf("", "0", "false") }) reject(ProxyRejectionReason.INVALID_TLS_VERIFICATION_OPTION)
+        return false
+    }
+
     private fun parseVlessOrTrojan(
         raw: String,
         protocol: ProxyProtocol,
         subscriptionId: String?,
         groupName: String
-    ): ServerProfileEntity? {
-        val parts = parseUrlParts(raw) ?: return null
-        if (parts.userInfo.isEmpty()) return null
+    ): ServerProfileEntity {
+        val parts = parseUrlParts(raw)
+        val credential = if (protocol == ProxyProtocol.VLESS) decodeUriComponent(parts.userInfo) else urlDecode(parts.userInfo)
+        if (credential.isBlank()) reject(ProxyRejectionReason.MISSING_CREDENTIAL)
         val params = parseQueryParams(parts.rawQuery)
-        val transportType = TransportType.parse(params["type"])
-        if (params["type"]?.lowercase()?.let { it !in supportedTransports } == true) return null
-        if (params["security"]?.lowercase()?.let { it !in setOf("none", "tls", "reality") } == true) return null
-        if (params["headerType"]?.let { it != "none" } == true) return null
-        val xhttpMode = params["mode"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (xhttpMode.isNotEmpty() &&
-            (transportType != TransportType.XHTTP || xhttpMode !in setOf("auto", "packet-up", "stream-up", "stream-one"))) {
-            return null
+        if (params.keys.any { it !in vlessAndTrojanParams }) reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
+        val allowInsecure = disablesTlsVerification(params)
+        val transport = params["type"]?.trim()?.lowercase(Locale.ROOT)
+        if (transport != null && transport !in supportedTransports) reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT)
+        val transportType = TransportType.parse(transport)
+        val security = params["security"]?.trim()?.lowercase(Locale.ROOT)
+        if (security != null && security !in setOf("none", "tls", "reality")) {
+            reject(ProxyRejectionReason.UNSUPPORTED_SECURITY)
+        }
+        val defaultSec = if (protocol == ProxyProtocol.TROJAN) SecurityType.TLS else SecurityType.NONE
+        val secType = if (security != null) SecurityType.parse(security) else defaultSec
+        val headerType = params["headerType"]?.trim().orEmpty()
+        if (headerType.isNotEmpty() && headerType != "none") reject(ProxyRejectionReason.UNSUPPORTED_HEADER_TYPE)
+        val mode = params["mode"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (mode.isNotEmpty()) when (transportType) {
+            TransportType.XHTTP -> if (mode !in ClientPolicy.xhttpModes) reject(ProxyRejectionReason.UNSUPPORTED_XHTTP_MODE)
+            TransportType.GRPC -> if (mode != "gun" && mode != "multi") reject(ProxyRejectionReason.UNSUPPORTED_GRPC_MODE)
+            else -> reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT_OPTION)
         }
         val packetEncoding = params["packetEncoding"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (packetEncoding.isNotEmpty() && (protocol != ProxyProtocol.VLESS || packetEncoding != "xudp")) return null
-        val supportedParams = setOf("encryption", "type", "security", "sni", "alpn", "fp", "pbk", "sid",
-            "path", "host", "serviceName", "flow", "allowInsecure", "insecure", "cs", "cipherSuites",
-            "fm", "finalMask", "finalmask", "ech", "echConfigList", "echForceQuery", "pqv", "mldsa65Verify",
-            "headerType", "mode", "authority", "packetEncoding")
-        if (params.keys.any { it !in supportedParams }) return null
+        if (packetEncoding.isNotEmpty() && (protocol != ProxyProtocol.VLESS || packetEncoding != "xudp")) {
+            reject(ProxyRejectionReason.UNSUPPORTED_PACKET_ENCODING)
+        }
+        val extra = params["extra"]?.trim().orEmpty()
+        if (extra.isNotEmpty() && (transportType != TransportType.XHTTP || !emptyJsonObject.matches(extra))) {
+            reject(ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA)
+        }
+        if (params.option("pcs") != null) reject(ProxyRejectionReason.UNSUPPORTED_CERTIFICATE_PIN)
+        if (params.option("vcn") != null) reject(ProxyRejectionReason.UNSUPPORTED_CERTIFICATE_NAME)
+
         val port = parts.port ?: 443
-        val remark = urlDecode(parts.rawFragment).trim().ifEmpty { "${parts.host}:$port" }
-        val defaultSec = if (protocol == ProxyProtocol.TROJAN) SecurityType.TLS else SecurityType.NONE
-        val secType = params["security"]?.let { SecurityType.parse(it) } ?: defaultSec
-        val ech = params["ech"] ?: params["echConfigList"].orEmpty()
+        val finalMasks = listOfNotNull(params.option("fm"), params.option("finalMask"), params.option("finalmask"))
+        // A nonempty alias must never be hidden by an earlier default.
+        if (finalMasks.any { protocol == ProxyProtocol.VLESS || !it.equals("none", ignoreCase = true) }) {
+            reject(ProxyRejectionReason.UNSUPPORTED_FINAL_MASK)
+        }
+        val ech = (params.option("ech") ?: params.option("echConfigList")).orEmpty()
+        val publicKey = params.option("pbk").orEmpty()
+        val shortId = params.option("sid").orEmpty()
+        val spiderX = params.option("spx").orEmpty()
+        val alpn = params.option("alpn").orEmpty()
+        val cipherSuites = params.alias("cs", "cipherSuites")
+        val path = params.option("path").orEmpty()
+        val serviceName = params.option("serviceName").orEmpty()
+        val sni = params.option("sni").orEmpty()
+        val fingerprint = params.option("fp")
+        val hostHeader = if (transportType == TransportType.GRPC) params.alias("authority", "host")
+            else params.option("host").orEmpty()
+        if (protocol == ProxyProtocol.VLESS) {
+            if (parts.rawPath.isNotEmpty() ||
+                (transportType != TransportType.GRPC && (serviceName.isNotEmpty() || params.option("authority") != null)) ||
+                (path.isNotEmpty() && transportType !in pathTransports)
+            ) {
+                reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT_OPTION)
+            }
+            // RAW has no Host header; the value is only usable as a fallback server name.
+            if (transportType == TransportType.TCP && hostHeader.isNotEmpty() &&
+                (secType == SecurityType.NONE || sni.isNotEmpty())
+            ) {
+                reject(ProxyRejectionReason.UNSUPPORTED_TRANSPORT_OPTION)
+            }
+            if (secType != SecurityType.REALITY && (publicKey.isNotEmpty() || shortId.isNotEmpty())) {
+                reject(ProxyRejectionReason.REALITY_OPTION_REQUIRES_REALITY)
+            }
+            // Validate new share links without changing admission of existing profiles or Backup v2.
+            if (secType == SecurityType.REALITY && (shortId.length > 16 || shortId.length % 2 != 0 ||
+                    shortId.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' })
+            ) {
+                reject(ProxyRejectionReason.INVALID_REALITY_SHORT_ID)
+            }
+            if ((secType != SecurityType.TLS && (alpn.isNotEmpty() || cipherSuites.isNotEmpty())) ||
+                (secType == SecurityType.NONE && (sni.isNotEmpty() || fingerprint != null))
+            ) {
+                reject(ProxyRejectionReason.UNSUPPORTED_SECURITY_OPTION)
+            }
+        }
         val featureOverrides = NodeFeatureOverrides(
             packetEncoding = packetEncoding,
-            xhttpMode = if (xhttpMode == "auto") "" else xhttpMode
+            spiderX = spiderX,
+            xhttpMode = mode.takeIf { transportType == TransportType.XHTTP && it != "auto" }.orEmpty(),
+            grpcMultiMode = transportType == TransportType.GRPC && mode == "multi"
         ).encode()
         return ServerProfileEntity(
-            name = remark,
+            name = urlDecode(parts.rawFragment).trim().ifEmpty { "${parts.host}:$port" },
             protocol = protocol.name,
             address = parts.host,
             port = port,
-            uuidOrPassword = urlDecode(parts.userInfo),
-            encryption = params["encryption"] ?: "none",
+            uuidOrPassword = credential,
+            encryption = if (protocol == ProxyProtocol.VLESS) ClientPolicy.canonicalVlessEncryption(params["encryption"].orEmpty())
+                else params["encryption"] ?: "none",
             transport = transportType.name,
             security = secType.name,
-            sni = params["sni"].orEmpty(),
-            alpn = params["alpn"].orEmpty(),
-            fingerprint = params["fp"] ?: "chrome",
-            publicKey = params["pbk"].orEmpty(),
-            shortId = params["sid"].orEmpty(),
-            path = params["path"].orEmpty(),
-            hostHeader = if (transportType == TransportType.GRPC) {
-                params["authority"] ?: params["host"].orEmpty()
-            } else params["host"].orEmpty(),
-            serviceName = params["serviceName"].orEmpty(),
-            flow = params["flow"].orEmpty(),
-            allowInsecure = params["allowInsecure"] == "1" ||
-                params["allowInsecure"]?.equals("true", ignoreCase = true) == true ||
-                params["insecure"] == "1",
-            cipherSuites = params["cs"] ?: params["cipherSuites"].orEmpty(),
-            finalMask = params["fm"] ?: params["finalMask"] ?: params["finalmask"].orEmpty(),
+            sni = sni,
+            alpn = alpn,
+            fingerprint = fingerprint ?: "chrome",
+            publicKey = publicKey,
+            shortId = shortId,
+            path = path,
+            hostHeader = hostHeader,
+            serviceName = serviceName,
+            flow = params["flow"]?.trim().orEmpty(),
+            allowInsecure = allowInsecure,
+            cipherSuites = cipherSuites,
+            finalMask = finalMasks.firstOrNull().orEmpty(),
             echConfigList = ech,
             echForceQuery = params["echForceQuery"] ?: if (ech.isNotBlank()) "half" else "none",
-            mldsa65Verify = params["pqv"] ?: params["mldsa65Verify"].orEmpty(),
+            mldsa65Verify = (params.option("pqv") ?: params.option("mldsa65Verify")).orEmpty(),
             subscriptionId = subscriptionId,
             groupName = groupName,
             rawUri = raw,
@@ -245,11 +339,12 @@ object ProxyUriParser {
 
     private fun parseShadowsocks(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
         val withoutScheme = raw.substring(raw.indexOf("://") + 3)
-        val params = parseQueryParams(raw.substringAfter('?', "").substringBefore('#'))
-        if (params.isNotEmpty()) return null
-        val hashIdx = withoutScheme.indexOf('#')
-        val remark = if (hashIdx >= 0) urlDecode(withoutScheme.substring(hashIdx + 1)).trim() else ""
-        val mainPart = (if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme).substringBefore('?')
+        val beforeFragment = withoutScheme.substringBefore('#')
+        if (parseQueryParams(beforeFragment.substringAfter('?', "")).isNotEmpty()) {
+            reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
+        }
+        val remark = urlDecode(withoutScheme.substringAfter('#', "")).trim()
+        val mainPart = beforeFragment.substringBefore('?')
 
         val methodAndPass: String
         val hostAndPort: String
@@ -271,13 +366,14 @@ object ProxyUriParser {
         if (colonIdx <= 0) return null
         val method = methodAndPass.substring(0, colonIdx)
         val password = methodAndPass.substring(colonIdx + 1)
-        val hp = splitHostPort(hostAndPort) ?: return null
+        val (host, port) = parseHostPort(hostAndPort)
+        if (port == null) reject(ProxyRejectionReason.INVALID_PORT)
 
         return ServerProfileEntity(
-            name = remark.ifEmpty { "${hp.first}:${hp.second}" },
+            name = remark.ifEmpty { "$host:$port" },
             protocol = ProxyProtocol.SHADOWSOCKS.name,
-            address = hp.first,
-            port = hp.second,
+            address = host,
+            port = port,
             uuidOrPassword = password,
             encryption = method,
             transport = TransportType.TCP.name,
@@ -290,10 +386,14 @@ object ProxyUriParser {
     }
 
     private fun parseSocks(raw: String, subscriptionId: String?, groupName: String): ServerProfileEntity? {
-        val parts = parseUrlParts(raw) ?: return null
+        val parts = parseUrlParts(raw)
         val params = parseQueryParams(parts.rawQuery)
-        if (params.keys.any { it !in setOf("security", "sni", "peer", "allowInsecure", "insecure", "fp") }) return null
-        if (params["security"]?.lowercase()?.let { it !in setOf("none", "tls") } == true) return null
+        if (params.keys.any { it !in setOf("security", "sni", "peer", "allowInsecure", "insecure", "fp") }) {
+            reject(ProxyRejectionReason.UNKNOWN_QUERY_OPTION)
+        }
+        if (params["security"]?.lowercase()?.let { it !in setOf("none", "tls") } == true) {
+            reject(ProxyRejectionReason.UNSUPPORTED_SECURITY)
+        }
         val decodedUser = if (parts.userInfo.isNotEmpty()) {
             if (parts.userInfo.contains(':')) urlDecode(parts.userInfo)
             else decodeBase64Safe(parts.userInfo)?.takeIf { it.contains(':') } ?: urlDecode(parts.userInfo)
@@ -313,8 +413,7 @@ object ProxyUriParser {
             security = if (params["security"].equals("tls", true)) SecurityType.TLS.name else SecurityType.NONE.name,
             sni = params["sni"] ?: params["peer"].orEmpty(),
             fingerprint = params["fp"] ?: "chrome",
-            allowInsecure = params["allowInsecure"] == "1" || params["allowInsecure"].equals("true", true) ||
-                params["insecure"] == "1",
+            allowInsecure = disablesTlsVerification(params),
             subscriptionId = subscriptionId,
             groupName = groupName,
             rawUri = raw,
@@ -328,9 +427,8 @@ object ProxyUriParser {
         uriString: String,
         subscriptionId: String? = null,
         groupName: String = "Local"
-    ): ServerProfileEntity? {
-        val clean = uriString.trim()
-        if (clean.isEmpty()) return null
+    ): ProxyParseResult {
+        val clean = ImportInput.trimEntry(uriString)
         val lower = clean.lowercase()
         return try {
             val parsed = when {
@@ -339,15 +437,30 @@ object ProxyUriParser {
                 lower.startsWith("trojan://") -> parseVlessOrTrojan(clean, ProxyProtocol.TROJAN, subscriptionId, groupName)
                 lower.startsWith("ss://") -> parseShadowsocks(clean, subscriptionId, groupName)
                 lower.startsWith("socks://") || lower.startsWith("socks5://") -> parseSocks(clean, subscriptionId, groupName)
-                else -> null
-            }
-            parsed?.takeIf(ClientPolicy::isSupported)
+                "://" in clean -> reject(ProxyRejectionReason.UNSUPPORTED_PROTOCOL)
+                else -> reject(ProxyRejectionReason.MALFORMED_LINK)
+            } ?: reject(ProxyRejectionReason.MALFORMED_LINK)
+            val reason = ClientPolicy.rejectionReason(parsed)
+            if (reason == null) ProxyParseResult.Success(parsed) else ProxyParseResult.Failure(reason)
+        } catch (rejection: RejectedLink) {
+            ProxyParseResult.Failure(rejection.reason)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
-            null
+            ProxyParseResult.Failure(ProxyRejectionReason.MALFORMED_LINK)
         }
     }
 
     private val supportedTransports = setOf("tcp", "raw", "ws", "websocket", "grpc", "httpupgrade", "xhttp", "splithttp")
+
+    internal fun expandLinkList(rawInput: String): String {
+        val trimmed = ImportInput.trimEntry(rawInput)
+        if (trimmed.contains("://") || RawXrayJsonSanitizer.looksLikeJsonConfig(trimmed)) return rawInput
+        val decoded = decodeBase64Safe(trimmed) ?: return rawInput
+        // The tolerant base64 decoder also accepts ordinary text; keep its source lines intact.
+        return decoded.takeIf { it.contains("://") || RawXrayJsonSanitizer.looksLikeJsonConfig(ImportInput.trimEntry(it)) }
+            ?: rawInput
+    }
 
     fun parseBatchWithReport(
         rawInput: String,
@@ -357,34 +470,33 @@ object ProxyUriParser {
         checkCancelled: () -> Unit = {}
     ): BatchParseReport {
         if (!ImportInput.isWithinLimit(rawInput)) {
-            return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportInput.TOO_LARGE))
+            return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportFailure.Message(ImportInput.TOO_LARGE)))
         }
-        val trimmed = rawInput.trim()
-        if (trimmed.isEmpty()) return BatchParseReport(emptyList(), 0, 0, emptyList())
-        val decoded = if (!trimmed.contains("://") && !RawXrayJsonSanitizer.looksLikeJsonConfig(trimmed)) {
-            decodeBase64Safe(trimmed) ?: trimmed
-        } else trimmed
-        if (RawXrayJsonSanitizer.looksLikeJsonConfig(decoded)) {
+        val decoded = expandLinkList(rawInput)
+        if (!ImportInput.isWithinLimit(decoded)) {
+            return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportFailure.Message(ImportInput.TOO_LARGE)))
+        }
+        val trimmed = ImportInput.trimEntry(decoded)
+        if (RawXrayJsonSanitizer.looksLikeJsonConfig(trimmed)) {
             val result = RawXrayJsonSanitizer.sanitizeRawXrayJson(
-                decoded, subscriptionId, groupName, includeSanitizedJson = false, checkCancelled = checkCancelled
+                trimmed, subscriptionId, groupName, includeSanitizedJson = false, checkCancelled = checkCancelled
             )
             val kept = if (topN > 0) result.extractedNodes.take(topN) else result.extractedNodes
             return BatchParseReport(kept, result.extractedNodes.size, result.extractedNodes.size - kept.size,
-                result.strippedDirectives, result.failures)
+                result.strippedDirectives, result.failures.map(ImportFailure::Message))
         }
         val nodes = mutableListOf<ServerProfileEntity>()
-        val failures = mutableListOf<String>()
-        decoded.lineSequence().map(String::trim)
-            .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
-            .forEachIndexed { index, line ->
-                checkCancelled()
-                if (index >= ImportInput.MAX_NODES) {
-                    return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportInput.TOO_MANY_NODES))
-                }
-                val node = parseSingleProxyUri(line, subscriptionId, groupName)
-                if (node == null) failures += "Line ${index + 1}: malformed or unsupported stable Xray link"
-                else nodes += node
+        val failures = mutableListOf<ImportFailure>()
+        ImportInput.entries(decoded).forEachIndexed { index, (sourceIndex, line) ->
+            checkCancelled()
+            if (index >= ImportInput.MAX_NODES) {
+                return BatchParseReport(emptyList(), 0, 0, emptyList(), listOf(ImportFailure.Message(ImportInput.TOO_MANY_NODES)))
             }
+            when (val parsed = parseSingleProxyUri(line, subscriptionId, groupName)) {
+                is ProxyParseResult.Success -> nodes += parsed.profile
+                is ProxyParseResult.Failure -> failures += ImportFailure.Link(sourceIndex + 1, parsed.reason)
+            }
+        }
         val kept = if (topN > 0) nodes.take(topN) else nodes
         return BatchParseReport(kept, nodes.size, nodes.size - kept.size, emptyList(), failures)
     }
@@ -392,7 +504,13 @@ object ProxyUriParser {
     fun toShareUri(profile: ServerProfileEntity): String {
         val protocol = ProxyProtocol.parse(profile.protocol)
         require(ClientPolicy.isSupported(profile)) { "This profile is not supported by the stable Xray client" }
-        if (protocol != ProxyProtocol.SOCKS && profile.rawUri.isNotBlank()) return profile.rawUri
+        if (protocol != ProxyProtocol.SOCKS && profile.rawUri.isNotBlank()) {
+            if (protocol != ProxyProtocol.VLESS) return profile.rawUri
+            val original = parseSingleProxyUri(profile.rawUri)
+            if (original is ProxyParseResult.Success &&
+                ConfigFingerprint.compute(original.profile) == ConfigFingerprint.compute(profile)
+            ) return profile.rawUri
+        }
         val remark = urlEncode(profile.name)
 
         return when (protocol) {
@@ -420,35 +538,47 @@ object ProxyUriParser {
                 "vmess://" + Base64Compat.encodeToString(jsonObj.toString().toByteArray(Charsets.UTF_8))
             }
             ProxyProtocol.VLESS, ProxyProtocol.TROJAN -> {
+                val isVless = protocol == ProxyProtocol.VLESS
+                val transport = TransportType.parse(profile.transport)
+                val security = SecurityType.parse(profile.security)
                 val features = if (profile.featureOverrides.isBlank()) null else NodeFeatureOverrides.decode(profile.featureOverrides)
                 val q = mutableListOf<String>()
-                if (protocol == ProxyProtocol.VLESS) q += "encryption=${profile.encryption.ifEmpty { "none" }}"
-                q += "security=${profile.security.lowercase()}"
-                q += "type=${profile.transport.lowercase()}"
-                if (profile.sni.isNotBlank()) q += "sni=${urlEncode(profile.sni)}"
-                if (profile.alpn.isNotBlank()) q += "alpn=${urlEncode(profile.alpn)}"
-                if (profile.fingerprint.isNotBlank()) q += "fp=${urlEncode(profile.fingerprint)}"
-                if (profile.publicKey.isNotBlank()) q += "pbk=${urlEncode(profile.publicKey)}"
-                if (profile.shortId.isNotBlank()) q += "sid=${urlEncode(profile.shortId)}"
-                if (profile.path.isNotBlank()) q += "path=${urlEncode(profile.path)}"
-                if (profile.hostHeader.isNotBlank()) q += "host=${urlEncode(profile.hostHeader)}"
-                if (profile.serviceName.isNotBlank()) q += "serviceName=${urlEncode(profile.serviceName)}"
+                if (isVless) q += "encryption=${urlEncode(ClientPolicy.canonicalVlessEncryption(profile.encryption))}"
+                q += "security=${security.name.lowercase()}"
+                q += "type=${transport.name.lowercase()}"
+                if (security != SecurityType.NONE) {
+                    if (profile.sni.isNotBlank()) q += "sni=${urlEncode(profile.sni)}"
+                    if (profile.fingerprint.isNotBlank()) q += "fp=${urlEncode(profile.fingerprint)}"
+                }
+                if (security == SecurityType.TLS) {
+                    if (profile.alpn.isNotBlank()) q += "alpn=${urlEncode(profile.alpn)}"
+                    if (profile.cipherSuites.isNotBlank()) q += "cs=${urlEncode(profile.cipherSuites)}"
+                }
+                if (security == SecurityType.REALITY) {
+                    if (profile.publicKey.isNotBlank()) q += "pbk=${urlEncode(profile.publicKey)}"
+                    if (profile.shortId.isNotBlank()) q += "sid=${urlEncode(profile.shortId)}"
+                }
+                if (features?.spiderX?.isNotBlank() == true) q += "spx=${urlEncode(features.spiderX)}"
+                if (profile.path.isNotBlank() && (!isVless || transport in pathTransports)) q += "path=${urlEncode(profile.path)}"
+                when (transport) {
+                    TransportType.GRPC -> {
+                        if (profile.hostHeader.isNotBlank()) q += "authority=${urlEncode(profile.hostHeader)}"
+                        if (profile.serviceName.isNotBlank()) q += "serviceName=${urlEncode(profile.serviceName)}"
+                    }
+                    TransportType.TCP -> if (profile.hostHeader.isNotBlank() &&
+                        (!isVless || (profile.sni.isBlank() && security != SecurityType.NONE))
+                    ) q += "host=${urlEncode(profile.hostHeader)}"
+                    else -> if (profile.hostHeader.isNotBlank()) q += "host=${urlEncode(profile.hostHeader)}"
+                }
                 if (profile.flow.isNotBlank()) q += "flow=${urlEncode(profile.flow)}"
-                if (protocol == ProxyProtocol.VLESS && features?.packetEncoding?.isNotBlank() == true) {
+                if (isVless && features?.packetEncoding?.isNotBlank() == true) {
                     q += "packetEncoding=${urlEncode(features.packetEncoding)}"
                 }
-                if (TransportType.parse(profile.transport) == TransportType.XHTTP &&
+                if (transport == TransportType.XHTTP &&
                     features?.xhttpMode?.isNotBlank() == true && features.xhttpMode != "auto") {
                     q += "mode=${urlEncode(features.xhttpMode)}"
                 }
-                if (profile.allowInsecure) q += "allowInsecure=1"
-                if (profile.cipherSuites.isNotBlank()) q += "cs=${urlEncode(profile.cipherSuites)}"
-                if (profile.finalMask.isNotBlank()) q += "fm=${urlEncode(profile.finalMask)}"
-                if (profile.echConfigList.isNotBlank()) q += "ech=${urlEncode(profile.echConfigList)}"
-                if (profile.echForceQuery.isNotBlank() && profile.echForceQuery != "none") {
-                    q += "echForceQuery=${urlEncode(profile.echForceQuery)}"
-                }
-                if (profile.mldsa65Verify.isNotBlank()) q += "pqv=${urlEncode(profile.mldsa65Verify)}"
+                if (features?.grpcMultiMode == true) q += "mode=multi"
                 "${protocol.scheme}://${urlEncode(profile.uuidOrPassword)}@${formatHost(profile.address)}:${profile.port}?${q.joinToString("&")}#$remark"
             }
             ProxyProtocol.SHADOWSOCKS -> {
@@ -467,7 +597,7 @@ object ProxyUriParser {
                 val uri = "socks://$userPart${formatHost(profile.address)}:${profile.port}$query#$remark"
                 val parsed = parseSingleProxyUri(uri)
                 // JSON can express options the SOCKS URI format cannot represent (e.g. ALPN).
-                require(parsed != null && ConfigFingerprint.compute(parsed) == ConfigFingerprint.compute(profile)) {
+                require(parsed is ProxyParseResult.Success && ConfigFingerprint.compute(parsed.profile) == ConfigFingerprint.compute(profile)) {
                     "This SOCKS configuration cannot be represented losslessly as a share link"
                 }
                 uri

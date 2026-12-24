@@ -3,12 +3,14 @@ package com.example
 import com.example.core.ClientPolicy
 import com.example.core.DirectRoutingMode
 import com.example.core.ProtocolGuardrails
+import com.example.core.ProxyRejectionReason
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.NodeFeatureOverrides
 import com.example.data.model.StabilitySettings
 import com.example.data.model.TriState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,6 +38,29 @@ class MinimalClientPolicyTest {
             assertFalse(transport, ClientPolicy.isSupported(vless.copy(transport = transport)))
         }
         assertFalse(ClientPolicy.isSupported(vless.copy(security = "unknown")))
+    }
+
+    @Test
+    fun storedRealityProfilesUseTheSameTypedTransportAndFlowPolicyAsShareLinks() {
+        val reality = vless.copy(security = "REALITY", publicKey = "fixture-key")
+        for (transport in listOf("RAW", "TCP", "XHTTP", "SPLITHTTP", "GRPC")) {
+            assertNull(ClientPolicy.rejectionReason(reality.copy(transport = transport)))
+        }
+        val rejected = listOf(
+            reality.copy(transport = "WS") to ProxyRejectionReason.UNSUPPORTED_REALITY_TRANSPORT,
+            reality.copy(transport = "HTTPUPGRADE") to ProxyRejectionReason.UNSUPPORTED_REALITY_TRANSPORT,
+            reality.copy(transport = "GRPC", publicKey = "") to ProxyRejectionReason.MISSING_REALITY_KEY,
+            reality.copy(transport = "XHTTP", flow = "xtls-rprx-vision") to ProxyRejectionReason.VISION_REQUIRES_RAW,
+            reality.copy(transport = "GRPC", flow = "xtls-rprx-vision-udp443") to ProxyRejectionReason.VISION_REQUIRES_RAW,
+            reality.copy(featureOverrides = NodeFeatureOverrides(grpcMultiMode = true).encode()) to
+                ProxyRejectionReason.UNSUPPORTED_GRPC_MODE,
+            reality.copy(allowInsecure = true) to ProxyRejectionReason.TLS_VERIFICATION_DISABLED
+        )
+        for ((profile, expected) in rejected) {
+            assertEquals(expected, ClientPolicy.rejectionReason(profile))
+            assertFalse(ClientPolicy.isSupported(profile))
+            assertTrue(runCatching { compileTestTunnelConfig(profile) }.isFailure)
+        }
     }
 
     @Test

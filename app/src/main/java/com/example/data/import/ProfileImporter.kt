@@ -3,6 +3,8 @@ package com.example.data.import
 import com.example.core.ClientPolicy
 import com.example.core.ConfigFingerprint
 import com.example.core.CountryDetector
+import com.example.core.ImportFailure
+import com.example.core.ImportFailure.Message
 import com.example.core.SubscriptionFetchResult
 import com.example.core.SubscriptionFetcher
 import com.example.core.SubscriptionInputException
@@ -58,13 +60,13 @@ class ProfileImporter internal constructor(
         results: List<LinkImporter.Result>,
         importProvider: suspend (LinkImporter.Result.Subscription) -> ImportSummary
     ): ImportSummary {
-        if (results.isEmpty()) return ImportSummary(failures = listOf("Nothing to import"))
+        if (results.isEmpty()) return ImportSummary(failures = listOf(Message("Nothing to import")))
         var profiles = 0
         var duplicates = 0
         var invalid = 0
         var subscriptions = 0
         var subscriptionFailure: SubscriptionInputFailure? = null
-        val failures = mutableListOf<String>()
+        val failures = mutableListOf<ImportFailure>()
         val notes = mutableListOf<String>()
         val pendingManualNodes = mutableListOf<ServerProfileEntity>()
         for (result in results) {
@@ -72,7 +74,7 @@ class ProfileImporter internal constructor(
             try {
                 when (result) {
                     is LinkImporter.Result.Unsupported -> {
-                        failures += result.reason
+                        failures += result.failure
                         subscriptionFailure = subscriptionFailure ?: result.subscriptionFailure
                         invalid++
                     }
@@ -83,7 +85,7 @@ class ProfileImporter internal constructor(
                         val accepted = result.nodes.filter(ClientPolicy::isSupported)
                         val rejectedCount = result.nodes.size - accepted.size
                         if (rejectedCount > 0) {
-                            failures += "Unsupported experimental servers were rejected"
+                            failures += Message("Unsupported experimental servers were rejected")
                             invalid += rejectedCount
                         }
                         pendingManualNodes += accepted
@@ -103,11 +105,11 @@ class ProfileImporter internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: SubscriptionInputException) {
-                failures += failure.reason.message
+                failures += Message(failure.reason.message)
                 subscriptionFailure = subscriptionFailure ?: failure.reason
                 invalid++
             } catch (_: Exception) {
-                failures += "Imported configuration could not be saved"
+                failures += Message("Imported configuration could not be saved")
             }
         }
         if (pendingManualNodes.isNotEmpty()) {
@@ -137,10 +139,10 @@ class ProfileImporter internal constructor(
         if (!canFetch()) {
             repository.recordSubscriptionRefreshFailure(subscription)
             repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription refresh skipped: no validated network")
-            return@fetching ImportSummary(failures = listOf("No validated network for subscription refresh"))
+            return@fetching ImportSummary(failures = listOf(Message("No validated network for subscription refresh")))
         }
         fetchAndReplace(subscription, groupName, isNew = false, useProviderName = false, automatic = automatic)
-    } ?: ImportSummary(failures = listOf("Could not update subscription"))
+    } ?: ImportSummary(failures = listOf(Message("Could not update subscription")))
 
     suspend fun importSubscriptionUrl(
         rawUrl: String,
@@ -172,7 +174,7 @@ class ProfileImporter internal constructor(
     }
 
     private fun inputFailure(reason: SubscriptionInputFailure, invalid: Int = 0): ImportSummary =
-        ImportSummary(invalid = invalid, failures = listOf(reason.message), subscriptionFailure = reason)
+        ImportSummary(invalid = invalid, failures = listOf(Message(reason.message)), subscriptionFailure = reason)
 
     private suspend fun fetchAndReplace(
         subscription: SubscriptionEntity,
@@ -191,8 +193,12 @@ class ProfileImporter internal constructor(
             if (!fetched.success || accepted.isEmpty()) {
                 if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
                 repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription returned no usable servers")
-                return fetched.inputFailure?.let { inputFailure(it, invalidCount) }
-                    ?: ImportSummary(invalid = invalidCount, failures = listOf("Could not update subscription"))
+                fetched.inputFailure?.let { return inputFailure(it, invalidCount) }
+                val linkFailures: List<ImportFailure> = fetched.report.failures.filterIsInstance<ImportFailure.Link>()
+                return ImportSummary(
+                    invalid = invalidCount,
+                    failures = linkFailures.ifEmpty { listOf(Message("Could not update subscription")) }
+                )
             }
             currentCoroutineContext().ensureActive()
             val seenFingerprints = HashSet<String>(accepted.size)
@@ -223,7 +229,7 @@ class ProfileImporter internal constructor(
                 deduped,
                 countryDetector,
                 isNew = isNew
-            ) ?: return ImportSummary(failures = listOf("Could not update subscription"))
+            ) ?: return ImportSummary(failures = listOf(Message("Could not update subscription")))
             repository.logEvent(LogLevel.INFO, LogCategory.SUBSCRIPTION,
                 if (isNew) "Subscription imported" else "Subscription refreshed")
             return ImportSummary(
@@ -241,7 +247,7 @@ class ProfileImporter internal constructor(
         } catch (_: Exception) {
             if (!isNew) repository.recordSubscriptionRefreshFailure(subscription)
             repository.logEvent(LogLevel.WARN, LogCategory.SUBSCRIPTION, "Subscription update failed")
-            return ImportSummary(failures = listOf("Could not update subscription"))
+            return ImportSummary(failures = listOf(Message("Could not update subscription")))
         }
     }
 }

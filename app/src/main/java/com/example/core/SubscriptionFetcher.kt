@@ -144,8 +144,9 @@ object SubscriptionFetcher {
         return SubscriptionFetchResult(
             success = success,
             report = report,
-            error = if (success) null else report.failures.firstOrNull() ?: "No supported stable Xray servers in subscription",
-            inputFailure = SubscriptionInputFailure.TOO_LARGE.takeIf { ImportInput.TOO_LARGE in report.failures },
+            error = if (success) null else (report.failures.firstOrNull() as? ImportFailure.Message)?.text
+                ?: "No supported stable Xray servers in subscription",
+            inputFailure = SubscriptionInputFailure.TOO_LARGE.takeIf { ImportFailure.Message(ImportInput.TOO_LARGE) in report.failures },
             userInfo = SubscriptionUserInfo.parse(response.header("subscription-userinfo")),
             profileTitle = response.header("profile-title")?.let(::decodePanelTitle)
         )
