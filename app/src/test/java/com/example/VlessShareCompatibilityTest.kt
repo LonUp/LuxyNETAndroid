@@ -147,7 +147,7 @@ class VlessShareCompatibilityTest {
             assertEquals(ConfigFingerprint.compute(defaults), ConfigFingerprint.compute(explicit))
         }
         val xhttp = "$base?type=xhttp&security=tls"
-        for (extra in listOf("", "%7B%7D", "%7B%20%09%7D", "%20%7B%7D%20")) {
+        for (extra in listOf("", "{}", "%7B%7D", "%7B%20%0A%20%7D", "%7B%20%09%0D%0A%7D", "%20%7B%7D%20")) {
             assertEquals(ConfigFingerprint.compute(parse(xhttp)), ConfigFingerprint.compute(parse("$xhttp&extra=$extra")))
         }
     }
@@ -158,6 +158,8 @@ class VlessShareCompatibilityTest {
             "$xhttp&mode=unsupported" to ProxyRejectionReason.UNSUPPORTED_XHTTP_MODE,
             "$base?security=tls&type=grpc&mode=unsupported" to ProxyRejectionReason.UNSUPPORTED_GRPC_MODE,
             "$xhttp&extra=%7B%22headers%22%3A1%7D" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,
+            "$xhttp&extra=%7B%0C%7D" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,
+            "$xhttp&extra=%7B%C2%A0%7D" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,
             "$xhttp&extra=%5B%5D" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,
             "$xhttp&extra=null" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,
             "$base?security=tls&extra=%7B%7D" to ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA,

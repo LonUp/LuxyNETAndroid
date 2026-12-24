@@ -190,8 +190,11 @@ object ProxyUriParser {
         "fm", "finalMask", "finalmask", "ech", "echConfigList", "echForceQuery", "pqv", "mldsa65Verify",
         "headerType", "mode", "authority", "packetEncoding", "extra", "pcs", "vcn"
     )
-    private val emptyJsonObject = Regex("""\{[ \t\r\n]*}""")
     private val pathTransports = setOf(TransportType.WS, TransportType.HTTPUPGRADE, TransportType.XHTTP)
+
+    private fun isEmptyJsonObject(value: String): Boolean =
+        value.startsWith('{') && value.endsWith('}') &&
+            (1 until value.lastIndex).all { value[it] in " \t\r\n" }
 
     private fun Map<String, String>.option(key: String): String? = get(key)?.takeUnless(String::isBlank)
 
@@ -246,7 +249,7 @@ object ProxyUriParser {
             reject(ProxyRejectionReason.UNSUPPORTED_PACKET_ENCODING)
         }
         val extra = params["extra"]?.trim().orEmpty()
-        if (extra.isNotEmpty() && (transportType != TransportType.XHTTP || !emptyJsonObject.matches(extra))) {
+        if (extra.isNotEmpty() && (transportType != TransportType.XHTTP || !isEmptyJsonObject(extra))) {
             reject(ProxyRejectionReason.UNSUPPORTED_XHTTP_EXTRA)
         }
         if (params.option("pcs") != null) reject(ProxyRejectionReason.UNSUPPORTED_CERTIFICATE_PIN)

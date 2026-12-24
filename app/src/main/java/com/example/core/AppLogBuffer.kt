@@ -73,6 +73,6 @@ internal class AppLogBuffer(private val activeProfile: () -> ServerProfileEntity
         private const val MAX_MESSAGE_LENGTH = 1024
         // Persian uses ZWNJ within words. Strip line breaks and directional controls while
         // preserving script joiners.
-        private val logControls = Regex("""(?:[\p{Cc}\p{Zl}\p{Zp}]|[\p{Cf}&&[^\u200c\u200d]])+""")
+        private val logControls = Regex("""(?:[\p{Cc}\p{Zl}\p{Zp}]|(?![\u200c\u200d])\p{Cf})+""")
     }
 }

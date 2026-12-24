@@ -88,6 +88,13 @@ class AppLogBufferTest {
         assertEquals(firstPass, buffer.entries.value.single())
     }
 
+    @Test fun controlRemovalPreservesBothJoinersAndCollapsesAdjacentControls() {
+        val buffer = AppLogBuffer()
+        val message = "a\u200cb\u200dc\u0000\n\u2028\u2029\u202e\uDB40\uDC01d"
+        val entry = buffer.record(LogLevel.INFO, LogCategory.CORE, message)
+        assertEquals("a\u200cb\u200dc d", entry.message)
+    }
+
     @Test fun redactionReadsCredentialLabelsEvenWhenTheProfileIsNamedAfterOne() {
         val profile = ServerProfileEntity(name = "password", uuidOrPassword = "q!")
         val buffer = AppLogBuffer { profile }
