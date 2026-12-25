@@ -11,6 +11,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -54,7 +55,7 @@ object SubscriptionFetcher {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .callTimeout(FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .forSubscriptions()
+            .forSubscriptions(Dns.SYSTEM)
     }
 
     internal suspend fun fetchSubscription(
@@ -76,7 +77,8 @@ object SubscriptionFetcher {
         val retired = SubscriptionFetchResult(false, error = "VPN stopped during subscription refresh")
         if (endpoint.retired.isCompleted) return@withContext retired
         VerificationTransport(endpoint).use { transport ->
-            val client = transport.client(FETCH_TIMEOUT_MS).newBuilder().forSubscriptions()
+            val baseClient = transport.client(FETCH_TIMEOUT_MS)
+            val client = baseClient.newBuilder().forSubscriptions(baseClient.dns)
             coroutineScope {
                 val fetching = async { fetch(client, request, subscriptionId, groupName, topNLimit) }
                 select {
@@ -90,8 +92,10 @@ object SubscriptionFetcher {
         }
     }
 
-    private fun OkHttpClient.Builder.forSubscriptions(): OkHttpClient =
-        followRedirects(false).followSslRedirects(false).addInterceptor(SubscriptionRedirectInterceptor).build()
+    private fun OkHttpClient.Builder.forSubscriptions(dns: Dns): OkHttpClient =
+        dns(SubscriptionUrlPolicy.validatingDns(dns))
+            .followRedirects(false).followSslRedirects(false)
+            .addInterceptor(SubscriptionRedirectInterceptor).build()
 
     private suspend fun fetch(
         client: OkHttpClient, request: Request, subscriptionId: String, groupName: String, topNLimit: Int
@@ -174,8 +178,9 @@ internal object SubscriptionRedirectInterceptor : Interceptor {
             if (redirects == MAX_REDIRECTS) throw SubscriptionRedirectException("Too many subscription redirects")
             val nextUrl = request.url.resolve(location)
                 ?: throw SubscriptionRedirectException("Invalid subscription redirect URL", SubscriptionInputFailure.INVALID_URL)
-            if ((request.url.isHttps && !nextUrl.isHttps) || SubscriptionUrlPolicy.rejection(nextUrl) != null) {
-                val reason = SubscriptionInputFailure.HTTPS_REQUIRED
+            val policyFailure = SubscriptionUrlPolicy.rejectionFailure(nextUrl)
+            if ((request.url.isHttps && !nextUrl.isHttps) || policyFailure != null) {
+                val reason = policyFailure ?: SubscriptionInputFailure.HTTPS_REQUIRED
                 throw SubscriptionRedirectException(reason.message, reason)
             }
             request = request.newBuilder().url(nextUrl).build()

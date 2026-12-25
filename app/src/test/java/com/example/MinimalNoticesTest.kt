@@ -76,6 +76,13 @@ class MinimalNoticesTest {
         assertEquals(input, UiText.translate("en", input))
     }
 
+    @Test fun nonPublicSubscriptionDestinationIsLocalized() {
+        assertEquals(
+            "نشانی اشتراک باید به یک مقصد عمومی در اینترنت اشاره کند",
+            UiText.translate("fa", "Subscription URL must use a public network destination")
+        )
+    }
+
     private fun resourcesFor(language: String): Context {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val configuration = Configuration(app.resources.configuration).apply { setLocale(Locale.forLanguageTag(language)) }
