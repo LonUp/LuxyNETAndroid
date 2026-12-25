@@ -1,6 +1,9 @@
 package com.example.core
 
 import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -23,6 +26,40 @@ class SubscriptionUrlPolicyTest {
             assertEquals(host, "Subscription URL must use HTTPS", SubscriptionUrlPolicy.rejection("http://$host/feed"))
         }
         assertNull(SubscriptionUrlPolicy.rejection("https://127.evil.com/feed"))
+        for (host in listOf("127.0.0.1", "10.0.0.1", "192.168.1.1", "[::1]", "[fd00::1]")) {
+            assertEquals(
+                host,
+                SubscriptionInputFailure.NON_PUBLIC_DESTINATION.message,
+                SubscriptionUrlPolicy.rejection("https://$host/feed")
+            )
+        }
+    }
+
+    @Test
+    fun dnsRejectsPrivateAndMixedAnswersButAllowsExplicitLoopbackFeeds() {
+        val privateDns = SubscriptionUrlPolicy.validatingDns(
+            Dns { listOf(InetAddress.getByName("10.0.0.7")) }
+        )
+        assertThrows(UnknownHostException::class.java) { privateDns.lookup("feed.example") }
+
+        val mixedDns = SubscriptionUrlPolicy.validatingDns(
+            Dns { listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("192.168.1.4")) }
+        )
+        assertThrows(UnknownHostException::class.java) { mixedDns.lookup("feed.example") }
+
+        val mappedPrivateDns = SubscriptionUrlPolicy.validatingDns(
+            Dns {
+                listOf(InetAddress.getByAddress(byteArrayOf(
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 10, 0, 0, 7
+                )))
+            }
+        )
+        assertThrows(UnknownHostException::class.java) { mappedPrivateDns.lookup("feed.example") }
+
+        val loopbackDns = SubscriptionUrlPolicy.validatingDns(
+            Dns { listOf(InetAddress.getByName("127.0.0.1"), InetAddress.getByName("::1")) }
+        )
+        assertEquals(2, loopbackDns.lookup("localhost").size)
     }
 
     @Test
@@ -34,6 +71,19 @@ class SubscriptionUrlPolicyTest {
                 client.newCall(Request.Builder().url("https://provider.example/start").build()).execute().close()
             }
             assertEquals("Subscription URL must use HTTPS", failure.message)
+            assertEquals(listOf("https://provider.example/start"), visited)
+        }
+    }
+
+    @Test
+    fun httpsRedirectsCannotTargetPrivateHttpsDestinations() {
+        for (destination in listOf("https://10.0.0.1/feed", "https://[fd00::1]/feed")) {
+            val visited = mutableListOf<String>()
+            val client = client(visited) { destination }
+            val failure = assertThrows(IOException::class.java) {
+                client.newCall(Request.Builder().url("https://provider.example/start").build()).execute().close()
+            }
+            assertEquals(SubscriptionInputFailure.NON_PUBLIC_DESTINATION.message, failure.message)
             assertEquals(listOf("https://provider.example/start"), visited)
         }
     }
