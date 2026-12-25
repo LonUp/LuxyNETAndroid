@@ -26,8 +26,8 @@ class ReleaseMetadataTest {
             .map { it.toIntOrNull() ?: -1 }
         assertTrue("versionName parts must parse, was '${BuildConfig.VERSION_NAME}'", minor >= 0 && patch >= 0)
         assertEquals(major * 10_000 + minor * 100 + patch, BuildConfig.VERSION_CODE)
-        // v3.8.3 was published with code 30803. Keep this check valid for future version overrides.
-        assertTrue("versionCode must exceed v3.8.3 (30803)", BuildConfig.VERSION_CODE > 30_803)
+        // v4.0.1 is the first build after v4.0.0 (40000). Allow newer version overrides.
+        assertTrue("versionCode must be at least v4.0.1 (40001)", BuildConfig.VERSION_CODE >= 40_001)
         assertTrue(
             "major*10_000 scheme requires a band of at least 100 per minor",
             minor in 0..99 && patch in 0..99

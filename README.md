@@ -6,6 +6,10 @@ A minimal native Android Xray client: **import your configuration, then connect*
 > billing failure since 2026-11-20). The authoritative release gate is the local
 > `scripts/release-gate.sh` — see `docs/release-process.md`.
 
+## 4.0.1
+
+- **Subscription security:** HTTPS subscription URLs cannot reach private or reserved IPs. Direct and SOCKS-proxied fetches validate literal IPs, all DNS answers, and every redirect target. Canonical loopback (`localhost`, `127.0.0.0/8`, and `::1`) remains supported over HTTP and HTTPS.
+
 ## 4.0.0
 
 - **Stability:** Connection attempts own their native core, tunnel verification, and teardown. Handoffs discard stale results; subscription refreshes coalesce and back off, and restore settings reconcile before connecting.
