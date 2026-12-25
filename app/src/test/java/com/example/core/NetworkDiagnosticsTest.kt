@@ -327,7 +327,7 @@ class NetworkDiagnosticsTest {
 }
 
 /** A disposable test key; the client still performs standard TLS validation and name checks. */
-private class LocalTestTls {
+internal class LocalTestTls {
     private val material = checkNotNull(javaClass.getResourceAsStream("/diagnostics-test.pem"))
         .bufferedReader().use { it.readText() }
     private val keyBytes = Base64.getMimeDecoder().decode(material.substringAfter("-----BEGIN PRIVATE KEY-----")

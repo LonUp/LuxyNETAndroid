@@ -47,13 +47,14 @@ object SubscriptionFetcher {
         }.getOrNull()?.takeIf { it.isNotEmpty() }
     }
 
-    private val directClient: OkHttpClient by lazy {
+    private val defaultDirectClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .socketFactory(VpnSocketProtector.createProtectedSocketFactory())
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .callTimeout(FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
             .forSubscriptions()
     }
 
@@ -63,7 +64,8 @@ object SubscriptionFetcher {
         groupName: String,
         userAgent: String = "LuxyVPN",
         topNLimit: Int = 0,
-        endpoint: VerificationEndpoint? = null
+        endpoint: VerificationEndpoint? = null,
+        directClient: OkHttpClient? = null
     ): SubscriptionFetchResult = withContext(Dispatchers.IO) {
         val cleanUrl = try {
             SubscriptionUrlPolicy.normalizeInput(url)
@@ -71,12 +73,15 @@ object SubscriptionFetcher {
             return@withContext SubscriptionFetchResult(false, error = failure.reason.message, inputFailure = failure.reason)
         }
         val request = Request.Builder().url(cleanUrl).header("User-Agent", userAgent.ifBlank { "LuxyVPN" }).build()
-        if (endpoint == null) return@withContext fetch(directClient, request, subscriptionId, groupName, topNLimit)
+        if (endpoint == null) {
+            val client = directClient?.forSubscriptions() ?: defaultDirectClient
+            return@withContext fetch(client, request, subscriptionId, groupName, topNLimit)
+        }
 
         val retired = SubscriptionFetchResult(false, error = "VPN stopped during subscription refresh")
         if (endpoint.retired.isCompleted) return@withContext retired
         VerificationTransport(endpoint).use { transport ->
-            val client = transport.client(FETCH_TIMEOUT_MS).newBuilder().forSubscriptions()
+            val client = transport.client(FETCH_TIMEOUT_MS).forSubscriptions()
             coroutineScope {
                 val fetching = async { fetch(client, request, subscriptionId, groupName, topNLimit) }
                 select {
@@ -90,8 +95,13 @@ object SubscriptionFetcher {
         }
     }
 
-    private fun OkHttpClient.Builder.forSubscriptions(): OkHttpClient =
-        followRedirects(false).followSslRedirects(false).addInterceptor(SubscriptionRedirectInterceptor).build()
+    private fun OkHttpClient.forSubscriptions(): OkHttpClient = newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .dns(SubscriptionUrlPolicy.checkedDns(dns))
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .addInterceptor(SubscriptionRedirectInterceptor)
+        .build()
 
     private suspend fun fetch(
         client: OkHttpClient, request: Request, subscriptionId: String, groupName: String, topNLimit: Int
@@ -101,11 +111,11 @@ object SubscriptionFetcher {
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (!continuation.isActive) return
-                val redirect = e as? SubscriptionRedirectException
+                val failure = e as? SubscriptionRequestException
                 continuation.resume(SubscriptionFetchResult(
                     false,
-                    error = redirect?.message ?: "Subscription request failed. Check your network and URL",
-                    inputFailure = redirect?.inputFailure
+                    error = failure?.message ?: "Subscription request failed. Check your network and URL",
+                    inputFailure = failure?.inputFailure
                 ))
             }
 
@@ -153,9 +163,6 @@ object SubscriptionFetcher {
     }
 }
 
-private class SubscriptionRedirectException(message: String, val inputFailure: SubscriptionInputFailure? = null) :
-    IOException(message)
-
 /** Follow validated GET redirects in one cancellable call, sharing the request deadline. */
 internal object SubscriptionRedirectInterceptor : Interceptor {
     private const val MAX_REDIRECTS = 5
@@ -171,12 +178,11 @@ internal object SubscriptionRedirectInterceptor : Interceptor {
             if (response.code !in redirectCodes || location == null) return response
             response.close()
 
-            if (redirects == MAX_REDIRECTS) throw SubscriptionRedirectException("Too many subscription redirects")
+            if (redirects == MAX_REDIRECTS) throw SubscriptionRequestException("Too many subscription redirects")
             val nextUrl = request.url.resolve(location)
-                ?: throw SubscriptionRedirectException("Invalid subscription redirect URL", SubscriptionInputFailure.INVALID_URL)
-            if ((request.url.isHttps && !nextUrl.isHttps) || SubscriptionUrlPolicy.rejection(nextUrl) != null) {
-                val reason = SubscriptionInputFailure.HTTPS_REQUIRED
-                throw SubscriptionRedirectException(reason.message, reason)
+                ?: throw SubscriptionRequestException("Invalid subscription redirect URL", SubscriptionInputFailure.INVALID_URL)
+            SubscriptionUrlPolicy.rejection(nextUrl, location, from = request.url)?.let {
+                throw SubscriptionRequestException(it)
             }
             request = request.newBuilder().url(nextUrl).build()
             redirects++

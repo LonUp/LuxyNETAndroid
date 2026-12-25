@@ -5,7 +5,9 @@ import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
 import com.example.core.ProxyUriParser
 import com.example.core.RawXrayJsonSanitizer
+import com.example.core.SubscriptionInputException
 import com.example.core.SubscriptionInputFailure
+import com.example.core.SubscriptionUrlPolicy
 import com.example.data.local.ServerProfileEntity
 import com.example.data.model.ProxyProtocol
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -43,9 +45,11 @@ object LinkImporter {
 
     private fun handleSubscription(input: String): Result? {
         if (!input.startsWith("http://", true) && !input.startsWith("https://", true)) return null
-        val url = input.toHttpUrlOrNull()
-            ?: return Result.Unsupported(Message(SubscriptionInputFailure.INVALID_URL.message), SubscriptionInputFailure.INVALID_URL)
-        return Result.Subscription(url.toString())
+        return try {
+            Result.Subscription(SubscriptionUrlPolicy.validateInput(input).toString())
+        } catch (failure: SubscriptionInputException) {
+            Result.Unsupported(Message(failure.reason.message), failure.reason)
+        }
     }
 
     private fun handleBatch(

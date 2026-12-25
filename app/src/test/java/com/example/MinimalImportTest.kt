@@ -9,6 +9,9 @@ import com.example.core.ImportFailure.Message
 import com.example.core.ImportInput
 import com.example.core.ProxyRejectionReason
 import com.example.core.ProxyUriParser
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
+import com.example.core.blockedSubscriptionLiterals
 import com.example.data.import.ImportSummary
 import com.example.data.import.ProfileImporter
 import com.example.data.local.LuxyVpnDatabase
@@ -614,6 +617,28 @@ class MinimalImportTest {
         // Loopback URLs stay allowed (local panels).
         repository.editSubscription(seeded.id, "Local", server.url("/still-local").toString())
         assertEquals("Local", repository.getAllSubscriptions().single().name)
+    }
+
+    @Test fun nonPublicHttpsLiteralsAreRejectedBySubscriptionImportAndEdit() = runBlocking {
+        server.enqueue(MockResponse().setBody(first))
+        assertEquals(1, importer.importText(server.url("/seed").toString()).subscriptions)
+        val seeded = repository.getAllSubscriptions().single()
+        val nodes = repository.getAllProfiles()
+        val reason = SubscriptionInputFailure.NON_PUBLIC_ADDRESS
+
+        for (host in blockedSubscriptionLiterals + "[::ffff:127.0.0.1]") {
+            val url = "https://$host/feed?token=fixture-secret"
+            for (summary in listOf(importer.importSubscriptionUrl(url), importer.importText(url))) {
+                assertEquals(host, reason, summary.subscriptionFailure)
+                assertEquals(listOf(Message(reason.message)), summary.failures)
+                assertEquals(0, summary.subscriptions)
+            }
+            val failure = runCatching { repository.editSubscription(seeded.id, "Changed", url) }.exceptionOrNull()
+            assertEquals(host, reason, (failure as? SubscriptionInputException)?.reason)
+        }
+        assertEquals(listOf(seeded), repository.getAllSubscriptions())
+        assertEquals(nodes, repository.getAllProfiles())
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun fetchFollowsLocalRedirectsAndRejectsPublicHttpBeforeSaving() = runBlocking {

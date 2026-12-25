@@ -422,7 +422,7 @@ object LuxyBackupManager {
 
     private fun parseSubscription(json: JSONObject): SubscriptionEntity {
         val url = json.requiredString("url").trim()
-        SubscriptionUrlPolicy.rejection(url)?.let { throw IllegalArgumentException(it) }
+        SubscriptionUrlPolicy.validateInput(url)
         return SubscriptionEntity(
             id = json.requiredString("id").also { require(isValidId(it)) },
             name = json.requiredString("name"),

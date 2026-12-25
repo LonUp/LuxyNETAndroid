@@ -723,6 +723,7 @@ class LuxyVpnViewModel internal constructor(
                 val summary = result.getOrElse { failure ->
                     val notice = when {
                         failure is RestoreReconciliationException -> checkNotNull(failure.message)
+                        failure is SubscriptionInputException -> failure.reason.message
                         failure.message == TunnelManager.RESTORE_CONNECTED -> TunnelManager.RESTORE_CONNECTED
                         failure.message == RESTORE_BUSY -> RESTORE_BUSY
                         else -> "Invalid backup file or wrong passphrase"

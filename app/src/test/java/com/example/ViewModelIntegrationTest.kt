@@ -141,6 +141,50 @@ class ViewModelIntegrationTest {
     }
 
     @Test
+    fun subscriptionAddressErrorsAreLocalizedAndDoNotExposeRedirectDetails() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val vm = LuxyVpnViewModel(app)
+            val reason = SubscriptionInputFailure.NON_PUBLIC_ADDRESS
+            val safeNotice = UiNotice.Message(reason.message)
+            val internalIp = "192.168.1.1"
+            val token = "fixture-secret"
+            val blocked = "https://$internalIp/private?token=$token"
+            val url = server.url("/subscription").toString()
+            server.enqueue(MockResponse().setBody("socks://fixture.example.test:1080"))
+            assertEquals(1, vm.importSubscriptionUrlAsync(url).subscriptions)
+            val saved = repository.getAllSubscriptions().single()
+
+            val edit = vm.saveSubscription(saved.id, "Changed", blocked, SubscriptionRefreshSchedule.DEFAULT)
+            assertEquals(reason, (edit.exceptionOrNull() as? SubscriptionInputException)?.reason)
+            assertEquals(safeNotice, vm.uiNotice.value)
+            assertEquals(saved, repository.getSubscription(saved.id))
+
+            val imported = vm.importDeepLinksAsync(blocked)
+            assertEquals(reason, imported.subscriptionFailure)
+            val importNotice = vm.uiNotice.value as UiNotice.Import
+            assertEquals(Message(reason.message), importNotice.firstFailure)
+            assertEquals(1, server.requestCount)
+
+            vm.clearUiNotice()
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", blocked))
+            vm.refreshSubscription(saved.id)
+            awaitMainUntil { vm.uiNotice.value == safeNotice }
+            val english = localizedNotice("en", safeNotice)
+            val persian = localizedNotice("fa", safeNotice)
+            assertEquals("Subscription URL points to a private or reserved address", english)
+            assertEquals("لینک اشتراک به یک نشانی خصوصی یا رزروشده اشاره می‌کند", persian)
+            for (output in listOf(english, persian, localizedNotice("en", importNotice), localizedNotice("fa", importNotice))) {
+                assertFalse(output.contains(internalIp))
+                assertFalse(output.contains(token))
+                assertFalse(output.contains("/private"))
+            }
+            assertEquals(url, repository.getSubscription(saved.id)?.url)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
     fun mixedQrRequiresConsentAndOnlySavesFeedsWithAcceptedNodes() = runBlocking {
         MockWebServer().use { server ->
             server.start()

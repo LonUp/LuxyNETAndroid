@@ -269,7 +269,14 @@ class TunnelVerificationAndLeakTest {
         private val httpReply: (DataOutputStream, DataInputStream) -> Unit = { output, _ ->
             output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
         },
-        private val tunnel: ((Socket) -> Unit)? = null
+        private val tunnel: ((Socket) -> Unit)? = null,
+        private val dnsAddresses: (Int) -> List<ByteArray> = { type ->
+            when (type) {
+                1 -> listOf(byteArrayOf(203.toByte(), 0, 113, 10))
+                28 -> listOf(InetAddress.getByName("2001:db8::10").address)
+                else -> throw AssertionError("Unexpected DNS type $type")
+            }
+        }
     ) : Closeable {
         val endpoint = VerificationEndpoint.allocate()
         private val listener = ServerSocket().apply {
@@ -280,6 +287,7 @@ class TunnelVerificationAndLeakTest {
         private val executor = Executors.newSingleThreadExecutor()
         private val handledConnections = LinkedBlockingQueue<Unit>()
         val destinations = CopyOnWriteArrayList<Pair<String, Int>>()
+        val dnsQuestions = CopyOnWriteArrayList<Pair<String, Int>>()
 
         init {
             executor.execute {
@@ -371,24 +379,23 @@ class TunnelVerificationAndLeakTest {
 
         private fun dnsAnswer(query: ByteArray): ByteArray {
             var offset = 12
+            val labels = mutableListOf<String>()
             while (true) {
                 val length = query[offset].toInt() and 0xff
                 offset += 1
                 if (length == 0) break
+                labels += String(query, offset, length, Charsets.US_ASCII)
                 offset += length
             }
             val type = ((query[offset].toInt() and 0xff) shl 8) or (query[offset + 1].toInt() and 0xff)
-            val address = when (type) {
-                1 -> byteArrayOf(203.toByte(), 0, 113, 10)
-                28 -> InetAddress.getByName("2001:db8::10").address
-                else -> throw AssertionError("Unexpected DNS type $type")
-            }
+            dnsQuestions += labels.joinToString(".") to type
+            val addresses = dnsAddresses(type)
             val response = ByteArrayOutputStream().apply {
                 val headerAndQuestion = query.copyOf().apply {
                     this[2] = 0x81.toByte()
                     this[3] = 0x80.toByte()
                     this[6] = 0
-                    this[7] = 1
+                    this[7] = addresses.size.toByte()
                     this[8] = 0
                     this[9] = 0
                     this[10] = 0
@@ -396,12 +403,14 @@ class TunnelVerificationAndLeakTest {
                 }
                 write(headerAndQuestion)
                 val answer = DataOutputStream(this)
-                answer.writeShort(0xc00c)
-                answer.writeShort(type)
-                answer.writeShort(1)
-                answer.writeInt(60)
-                answer.writeShort(address.size)
-                answer.write(address)
+                for (address in addresses) {
+                    answer.writeShort(0xc00c)
+                    answer.writeShort(type)
+                    answer.writeShort(1)
+                    answer.writeInt(60)
+                    answer.writeShort(address.size)
+                    answer.write(address)
+                }
                 answer.flush()
             }.toByteArray()
             return response

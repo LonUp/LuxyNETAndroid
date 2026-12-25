@@ -7,7 +7,10 @@ import com.example.core.Base64Compat
 import com.example.core.ConfigFingerprint
 import com.example.core.DirectRoutingMode
 import com.example.core.LuxyBackupManager
+import com.example.core.SubscriptionInputException
+import com.example.core.SubscriptionInputFailure
 import com.example.core.SubscriptionNodePreference
+import com.example.core.blockedSubscriptionLiterals
 import com.example.data.local.LuxyVpnDatabase
 import com.example.data.local.ServerProfileEntity
 import com.example.data.local.SettingsDataStore
@@ -475,7 +478,7 @@ class BackupAndRestoreTest {
     }
 
     @Test
-    fun restoreRejectsPublicHttpInAnOtherwiseValidBackupBeforeWriting() = runBlocking {
+    fun restoreRejectsPublicHttpAndNonPublicHttpsInOtherwiseValidBackupsBeforeWriting() = runBlocking {
         val target = newDatabase()
         val passphrase = "backup passphrase"
         val backup = LuxyBackupManager.exportEncryptedBackup(
@@ -485,20 +488,26 @@ class BackupAndRestoreTest {
         ).getOrThrow()
         val envelope = JSONObject(backup.document)
         val payload = decryptPayload(envelope, passphrase)
-        payload.getJSONArray("subscriptions").getJSONObject(0).put("url", "http://feed.example/sub")
-        val body = JSONObject()
-        for (field in listOf("manualProfiles", "subscriptions", "subscriptionNodePreferences", "settings")) {
-            body.put(field, payload.get(field))
-        }
-        val digest = MessageDigest.getInstance("SHA-256").digest(canonical(body).toByteArray(Charsets.UTF_8))
-        payload.put("payloadSha256", digest.joinToString("") { "%02x".format(it) })
         val settingsBefore = dataStore.settingsFlow.first()
-
-        val result = BackupRepositoryHelper.restoreBackup(target, dataStore, encryptPayload(envelope, payload, passphrase), passphrase)
-        assertEquals("Subscription URL must use HTTPS", result.exceptionOrNull()?.message)
-        assertTrue(target.serverProfileDao().getAll().isEmpty())
-        assertTrue(target.subscriptionDao().getAll().isEmpty())
-        assertEquals(settingsBefore, dataStore.settingsFlow.first())
+        val rejected = listOf("http://feed.example/sub" to SubscriptionInputFailure.HTTPS_REQUIRED) +
+            blockedSubscriptionLiterals.map { "https://$it/sub?token=test-token" to SubscriptionInputFailure.NON_PUBLIC_ADDRESS }
+        for ((url, reason) in rejected) {
+            payload.getJSONArray("subscriptions").getJSONObject(0).put("url", url)
+            val body = JSONObject()
+            for (field in listOf("manualProfiles", "subscriptions", "subscriptionNodePreferences", "settings")) {
+                body.put(field, payload.get(field))
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(canonical(body).toByteArray(Charsets.UTF_8))
+            payload.put("payloadSha256", digest.joinToString("") { "%02x".format(it) })
+            val document = encryptPayload(envelope, payload, passphrase)
+            val result = BackupRepositoryHelper.restoreBackup(target, dataStore, document, passphrase)
+            val failure = result.exceptionOrNull() as? SubscriptionInputException
+            assertEquals(url, reason, failure?.reason)
+            assertEquals(reason.message, failure?.message)
+            assertTrue(target.serverProfileDao().getAll().isEmpty())
+            assertTrue(target.subscriptionDao().getAll().isEmpty())
+            assertEquals(settingsBefore, dataStore.settingsFlow.first())
+        }
     }
 
     @Test
